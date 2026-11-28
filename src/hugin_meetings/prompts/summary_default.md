@@ -36,10 +36,10 @@ Answer the following:
 Write your answer using the following structure (omit sections that do not fit, add sections as needed):
 
 ## Meeting Summary
-[Short description: who, what, where]
+[The most important things that came out of the meeting, in two to four sentences: what was decided, what changed, what is new, and where the parties did not agree. This paragraph goes into the project's log and is read much later by someone leafing through the project's history, so do not say here who attended or where the meeting was held.]
 
-### Purpose
-Short description of why the meeting seems to have been held.
+### About the Meeting
+Who attended, where and how the meeting was held, and what it was for.
 
 ### Main Points
 - Bulleted list of the most important topics discussed.
