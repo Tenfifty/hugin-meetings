@@ -80,6 +80,9 @@ class MeetingsConfig(SharedConfig):
     # Optional H3 section carved out of the summary for personal follow-ups
     # (e.g. "### For Me" or "### Personal"). Empty disables extraction.
     personal_section_header: str = ""
+    # Give the summarizer the start page of the session's verified project
+    # (``pipeline.project_page_path``) as context for names and terms.
+    summary_project_context: bool = True
 
     @property
     def raw_audio_dir(self) -> Path:
@@ -134,6 +137,7 @@ class MeetingsConfig(SharedConfig):
             summarize_prompt_path=_meet_path("summarize_prompt_path", None),
             summary_header=meetings.get("summary_header", "## Meeting Summary"),
             personal_section_header=meetings.get("personal_section_header", ""),
+            summary_project_context=bool(meetings.get("summary_project_context", True)),
         )
 
 

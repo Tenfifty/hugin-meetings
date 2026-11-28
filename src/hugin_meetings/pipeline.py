@@ -702,6 +702,21 @@ def current_customer_path(name: str | None, path: Path | None) -> Path | None:
     return resolve_customer_path(name, []) or path
 
 
+# A project's knowledge-layer start page sits in the folder named after its
+# note: <projects_dir>/<Project>/<Project> - <topic>.md, and the same one level
+# down for a note in an inactive dir. The topic is localised like the vault's
+# other fixed names; languages without an entry get the English one.
+PROJECT_PAGE_TOPICS = {"sv": "nuläge"}
+DEFAULT_PROJECT_PAGE_TOPIC = "current state"
+
+
+def project_page_path(note_path: Path, language: str) -> Path:
+    """Where the start page for the project whose running log is ``note_path`` lives."""
+    topic = PROJECT_PAGE_TOPICS.get(language, DEFAULT_PROJECT_PAGE_TOPIC)
+    name = note_path.stem
+    return note_path.parent / name / f"{name} - {topic}.md"
+
+
 def _customer_note_filename(name: str) -> str:
     cleaned = re.sub(r"[\\/]+", "-", name).strip().strip(".")
     if not cleaned:
