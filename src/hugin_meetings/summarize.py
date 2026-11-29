@@ -14,6 +14,7 @@ from hugin.llm import run_prompt
 from hugin.prompts import resolve_prompt
 
 from . import context as meeting_context
+from . import inbox as meeting_inbox
 from .cli_utils import resolve_transcript_md
 from .config import load_config
 from .pipeline import extract_timestamp, project_page_path, summary_md_path
@@ -123,6 +124,8 @@ def process_transcript(model_key: str, md_path: Path):
     # Which page the summary saw, so one made without a page, or before the
     # page changed, can be told apart from one made with it.
     meeting_context.record_applied(ts, summary_project_page=str(project_page) if project_page else "")
+    # What the user took on in the meeting goes to their inbox as suggestions.
+    meeting_inbox.suggest_safely(ts, out_path)
 
 
 def find_unsummarized() -> list[Path]:
