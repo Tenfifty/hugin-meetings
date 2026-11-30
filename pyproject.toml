@@ -32,6 +32,8 @@ transcribe = [
     # sortformer.py: KMeans for splitting shared speaker slots, wav reading.
     "scikit-learn",
     "soundfile",
+    # live.py: keeps the language probe from spinning the BLAS thread pool.
+    "threadpoolctl",
     "torch>=2.8,<2.9",
     "torchaudio>=2.8,<2.9",
     "whisperx>=3.8,<3.9",

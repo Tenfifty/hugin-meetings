@@ -104,6 +104,26 @@ class MeetingsConfig(SharedConfig):
         return self.archive_dir("hugin-meetings") / "enrollments"
 
     @property
+    def marks_dir(self) -> Path:
+        """What a person marked or wrote during a meeting (``marks.py``): write-once archive."""
+        return self.archive_dir("hugin-meetings") / "marks"
+
+    @property
+    def live_state_dir(self) -> Path:
+        """One directory per live run: what it wrote, with times, and where a reader was."""
+        return self.state_dir / "live"
+
+    @property
+    def live_note_dir(self) -> Path:
+        """Where the live transcript notes are written.
+
+        Beside the meetings folder, not in it: a live note is working material
+        that is removed once the transcript of record exists, and tools that
+        read the meetings folder should not find a second transcript there.
+        """
+        return self.transcripts_dir.parent.parent / "live"
+
+    @property
     def speakers_dir(self) -> Path:
         """Enrolled speaker profiles: a cache folded from ``enrollments_dir``, safe to wipe."""
         return self.state_dir / "speakers"

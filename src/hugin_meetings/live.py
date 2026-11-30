@@ -35,7 +35,16 @@ before that is transcribed twice.
 The echo delay belongs to one pair of recorder processes, so it is measured
 again for every part.
 
-Not handled: any language but the one the model was trained on.
+The model follows the language. Swedish is recognised by a model trained for
+it and every other language by the multilingual model it was made from, and
+which of them a meeting is in is not known when it starts: it often opens in
+one language and changes when a guest joins. ``LanguageFollower`` listens to
+the last stretch of speech every few utterances and changes model when the
+language has changed.
+
+What a person marks goes to the archive (``marks.py``), and a task also to
+their inbox, at once. The note and the run's state are working material:
+``transcribe.py`` removes them when the transcript of record is written.
 """
 
 from __future__ import annotations
@@ -50,6 +59,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -82,7 +92,21 @@ TAIL_S = 0.5
 BLOCK_GAP_S = 3.0
 BLOCK_MAX_S = 45.0
 
-DEFAULT_MODEL = "KlangAI/pianissimo-sv"
+# The model for each language. Pianissimo is Parakeet TDT 0.6B v3 trained on
+# Swedish; every other language gets the model it was made from, which knows
+# 25 European ones. Pianissimo still writes English, but worse: on one English
+# meeting of 35 minutes (2026-11-30) it shared 88 % of the batch transcript's
+# words on sys and the multilingual model 96 %. Override or extend with
+# ``meetings.live_models: {<lang>: <model>}`` and ``meetings.live_model``.
+DEFAULT_LIVE_MODELS = {"sv": "KlangAI/pianissimo-sv"}
+DEFAULT_MODEL = "nvidia/parakeet-tdt-0.6b-v3"
+# The language is asked for again after this much new speech, over the last
+# window of it, and the model changes when this many answers in a row name
+# another language than the one in use. So a change of language shows after
+# some 20 to 30 seconds of speech, and one stray sentence changes nothing.
+PROBE_EVERY_S = 10.0
+PROBE_WINDOW_S = 20.0
+PROBE_AGREE = 2
 CHANNELS = ("mic", "sys")
 HEADER_RE = re.compile(r"^\*\*\[(\d\d):(\d\d):(\d\d)\] (\w+)\*\*\s*$")
 MARK_KINDS = ("important", "comment", "todo", "research")
@@ -276,10 +300,93 @@ class EchoCanceller:
 # ---------------------------------------------------------------- recognizer
 
 
+def live_model_for(language: str, cfg) -> str:
+    meetings = cfg.raw.get("meetings", {}) or {}
+    models = {**DEFAULT_LIVE_MODELS, **(meetings.get("live_models") or {})}
+    return models.get(language, meetings.get("live_model", DEFAULT_MODEL))
+
+
+Detector = Callable[[np.ndarray], tuple[str, float]]
+
+
+def whisper_language_detector(device: str = "cpu") -> tuple[Detector, tuple[str, ...], float]:
+    """The batch pipeline's language probe (``langid.py``) for one stretch of speech.
+
+    Returns the detector, the languages that count and the probability an
+    answer needs. A small Whisper, since the question is much easier than
+    recognition, on the device the recogniser runs on.
+
+    The answer is asked for with numpy's BLAS pool held to one thread.
+    Whisper's mel filter is a small matrix product, and left alone the pool
+    wakes every core for it and keeps them spinning afterwards: one answer
+    then cost a whole CPU second, against 0.03 with the limit, on the
+    graphics card (2026-11-30). On the CPU it is 1.1 seconds with the limit.
+    """
+    from faster_whisper import WhisperModel
+    from threadpoolctl import threadpool_limits
+
+    from . import langid
+
+    settings = langid._settings()
+    if device == "cuda":
+        model = WhisperModel(settings["model"], device="cuda", compute_type="float16")
+    else:
+        model = WhisperModel(settings["model"], device="cpu", compute_type=settings["compute_type"], cpu_threads=2)
+
+    def detect(audio: np.ndarray) -> tuple[str, float]:
+        with threadpool_limits(limits=1, user_api="blas"):
+            language, probability, _ = model.detect_language(
+                audio[: model.feature_extractor.n_samples], vad_filter=False, language_detection_segments=1
+            )
+        return language, probability
+
+    return detect, settings["languages"], settings["threshold"]
+
+
+class LanguageFollower:
+    """Which language the meeting is in now, from the speech that was just heard.
+
+    Both channels feed it: they carry one conversation. An answer outside the
+    languages meetings are held in, or a weak one, is the probe being
+    confused and is not counted.
+    """
+
+    def __init__(self, detect: Detector, language: str, languages: Iterable[str], threshold: float = 0.5):
+        self.detect = detect
+        self.language = language
+        self.languages = tuple(languages)
+        self.threshold = threshold
+        self.recent: deque[np.ndarray] = deque()
+        self.held = 0
+        self.fresh = 0
+        self.answers: list[str] = []
+
+    def heard(self, audio: np.ndarray) -> str | None:
+        """Take one utterance. Returns a language when the meeting has changed to it."""
+        self.recent.append(audio)
+        self.held += len(audio)
+        self.fresh += len(audio)
+        window = int(PROBE_WINDOW_S * SAMPLE_RATE)
+        while self.held - len(self.recent[0]) >= window:
+            self.held -= len(self.recent.popleft())
+        if self.fresh < PROBE_EVERY_S * SAMPLE_RATE:
+            return None
+        self.fresh = 0
+        language, probability = self.detect(np.concatenate(self.recent)[-window:])
+        if language not in self.languages or probability < self.threshold:
+            return None
+        self.answers = (self.answers + [language])[-PROBE_AGREE:]
+        if language != self.language and self.answers == [language] * PROBE_AGREE:
+            self.language = language
+            return language
+        return None
+
+
 class Recognizer:
-    """One NeMo ASR model, kept loaded for the whole meeting."""
+    """One NeMo ASR model, kept loaded until the language changes."""
 
     def __init__(self, model_name: str = DEFAULT_MODEL, device: str = "auto"):
+        self.name = model_name
         import logging
 
         import torch
@@ -305,6 +412,15 @@ class Recognizer:
                 audio=[audio], batch_size=1, return_hypotheses=True, verbose=False
             )
         return (hypotheses[0].text or "").strip()
+
+    def close(self) -> None:
+        """Give the memory back before another model is loaded."""
+        import gc
+
+        self.model = None
+        gc.collect()
+        if self.device == "cuda":
+            self.torch.cuda.empty_cache()
 
 
 # ----------------------------------------------------------------- the note
@@ -567,14 +683,11 @@ class LiveState:
 
 
 def live_root(cfg) -> Path:
-    return cfg.state_dir / "live"
+    return cfg.live_state_dir
 
 
 def live_note_dir(cfg) -> Path:
-    # Beside the meetings folder, not in it: the note is working material that
-    # is thrown away, and tools that read the meetings folder should not find
-    # a second transcript there. Prototype default; a config key when it stays.
-    return cfg.transcripts_dir.parent.parent / "live"
+    return cfg.live_note_dir
 
 
 def state_for(cfg, name: str, out_dir: Path | None = None) -> LiveState:
@@ -614,6 +727,10 @@ class Transcriber:
         cancel_echo: bool = True,
         written_until: dict[str, float] | None = None,
         quiet: bool = False,
+        follower: LanguageFollower | None = None,
+        model_for: Callable[[str], str] | None = None,
+        load: Callable[[str], object] | None = None,
+        on_language: Callable[[], None] | None = None,
     ):
         channels = list(channels)
         self.segmenters = {channel: Segmenter(channel, vad, start) for channel in channels}
@@ -627,6 +744,25 @@ class Transcriber:
         self.written_until = written_until or {}
         self.quiet = quiet
         self.echo_delays: list[dict] = []
+        # The language is followed only when all three are given.
+        self.follower = follower if model_for and load else None
+        self.model_for = model_for
+        self.load = load
+        self.on_language = on_language
+        self.languages: list[dict] = []
+        if self.follower is not None:
+            self.languages.append({"language": self.follower.language, "from": round(start, 1)})
+
+    def _change_language(self, language: str, position: float) -> None:
+        model = self.model_for(language)
+        self.languages.append({"language": language, "from": round(position, 1)})
+        print(f"Language: {language} from {format_time(position)}, model {model}.", file=sys.stderr, flush=True)
+        if model != getattr(self.recognizer, "name", None):
+            self.recognizer.close()
+            self.recognizer = None  # nothing holds the old model while the new one loads
+            self.recognizer = self.load(model)
+        if self.on_language is not None:
+            self.on_language()
 
     # sys has played this long in a new part without an echo being found:
     # the call has moved to headphones, and the mic is left alone again.
@@ -703,6 +839,10 @@ class Transcriber:
                     f"[{format_time(segment.start)} {segment.channel} +{delay:.1f}s] {' '.join(entry['lines'])}",
                     flush=True,
                 )
+            if self.follower is not None:
+                changed = self.follower.heard(segment.audio)
+                if changed:
+                    self._change_language(changed, segment.end)
 
 
 def _interrupt_on_sigterm() -> None:
@@ -710,6 +850,37 @@ def _interrupt_on_sigterm() -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
+
+
+def _recognition(args: argparse.Namespace, cfg, language: str = "") -> dict:
+    """The recogniser to start with, and what it takes to follow the language.
+
+    ``--model`` is one model whatever is spoken and ``--language`` one
+    language for the whole meeting. Otherwise the meeting starts in
+    ``language`` (the configured one when none is given) and is followed.
+    """
+
+    def load(name: str) -> Recognizer:
+        print(f"Loading {name} ...", file=sys.stderr, flush=True)
+        return Recognizer(name, args.device)
+
+    def model_for(language: str) -> str:
+        return live_model_for(language, cfg)
+
+    if args.model:
+        return {"recognizer": load(args.model), "language": ""}
+    if args.language != "auto":
+        return {"recognizer": load(model_for(args.language)), "language": args.language}
+    language = language or cfg.language
+    recognizer = load(model_for(language))
+    detect, languages, threshold = whisper_language_detector(recognizer.device)
+    return {
+        "recognizer": recognizer,
+        "language": language,
+        "follower": LanguageFollower(detect, language, languages, threshold),
+        "model_for": model_for,
+        "load": load,
+    }
 
 
 # ------------------------------------------------------------------- replay
@@ -738,6 +909,17 @@ def _pcm(data: bytes) -> np.ndarray:
     return np.frombuffer(data[: len(data) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def _save_meta(state: LiveState, meta: dict, transcriber: Transcriber, language: str) -> None:
+    """What ``status`` and the other commands read about the run."""
+    meta["model"] = transcriber.recognizer.name
+    meta["device"] = transcriber.recognizer.device
+    # The language now, or "" when one model was asked for whatever is spoken.
+    meta["language"] = transcriber.languages[-1]["language"] if transcriber.languages else language
+    meta["languages"] = transcriber.languages
+    meta["echo"] = transcriber.echo_delays
+    state.meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
 def replay(args: argparse.Namespace) -> int:
     from .config import load_config
     from .pipeline import scan_raw_audio_sessions
@@ -753,8 +935,8 @@ def replay(args: argparse.Namespace) -> int:
     start = parse_time(args.start)
     stop = start + parse_time(args.duration) if args.duration else None
 
-    print(f"Loading {args.model} ...", file=sys.stderr)
-    recognizer = Recognizer(args.model, args.device)
+    recognition = _recognition(args, cfg)
+    language = recognition.pop("language")
     writer = NoteWriter(
         state.note,
         state.blocks,
@@ -777,15 +959,6 @@ def replay(args: argparse.Namespace) -> int:
         for channel, parts in (("mic", session.mic_parts), ("sys", session.sys_parts))
         if parts
     }
-    transcriber = Transcriber(
-        sources,
-        recognizer,
-        silero_vad(args.max_speech, args.min_silence),
-        writer,
-        start=start,
-        cancel_echo=not args.no_echo_cancel,
-        quiet=args.quiet,
-    )
     meta = {
         "name": name,
         "session": args.session,
@@ -794,12 +967,21 @@ def replay(args: argparse.Namespace) -> int:
         "started_wall": time.time(),
         "start_offset": start,
         "speed": args.speed,
-        "model": args.model,
-        "device": recognizer.device,
         "pid": os.getpid(),
         "ended_at": None,
     }
-    state.meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    transcriber = Transcriber(
+        sources,
+        recognition.pop("recognizer"),
+        silero_vad(args.max_speech, args.min_silence),
+        writer,
+        start=start,
+        cancel_echo=not args.no_echo_cancel,
+        quiet=args.quiet,
+        on_language=lambda: _save_meta(state, meta, transcriber, language),
+        **recognition,
+    )
+    _save_meta(state, meta, transcriber, language)
     if out_dir is None:
         (live_root(cfg) / "current").write_text(name + "\n", encoding="utf-8")
     print(f"Note: {state.note}", file=sys.stderr)
@@ -830,8 +1012,7 @@ def replay(args: argparse.Namespace) -> int:
         for proc in sources.values():
             proc.kill()
         meta["ended_at"] = round(position, 2)
-        meta["echo"] = transcriber.echo_delays
-        state.meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _save_meta(state, meta, transcriber, language)
     return 0
 
 
@@ -1071,8 +1252,9 @@ def run(args: argparse.Namespace) -> int:
     for entry in earlier:
         written_until[entry["channel"]] = max(written_until.get(entry["channel"], 0.0), entry["end"])
 
-    print(f"Loading {args.model} ...", file=sys.stderr, flush=True)
-    recognizer = Recognizer(args.model, args.device)
+    # A run that carries on starts in the language the last one ended in.
+    recognition = _recognition(args, cfg, state.read_meta().get("language", "") if earlier else "")
+    language = recognition.pop("language")
     writer = NoteWriter(
         state.note,
         state.blocks,
@@ -1086,15 +1268,6 @@ def run(args: argparse.Namespace) -> int:
     )
     if not earlier and state.cursor.exists():
         state.cursor.unlink()
-    transcriber = Transcriber(
-        CHANNELS,
-        recognizer,
-        silero_vad(args.max_speech, args.min_silence),
-        writer,
-        cancel_echo=not args.no_echo_cancel,
-        written_until=written_until,
-        quiet=args.quiet,
-    )
     meta = {
         "name": name,
         "session": session_id,
@@ -1103,12 +1276,21 @@ def run(args: argparse.Namespace) -> int:
         "started_wall": started_wall,
         "start_offset": 0.0,
         "speed": 1.0,
-        "model": args.model,
-        "device": recognizer.device,
         "pid": os.getpid(),
         "ended_at": None,
     }
-    state.meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    transcriber = Transcriber(
+        CHANNELS,
+        recognition.pop("recognizer"),
+        silero_vad(args.max_speech, args.min_silence),
+        writer,
+        cancel_echo=not args.no_echo_cancel,
+        written_until=written_until,
+        quiet=args.quiet,
+        on_language=lambda: _save_meta(state, meta, transcriber, language),
+        **recognition,
+    )
+    _save_meta(state, meta, transcriber, language)
     if out_dir is None:
         (live_root(cfg) / "current").write_text(name + "\n", encoding="utf-8")
     print(f"Note: {state.note}", file=sys.stderr, flush=True)
@@ -1156,8 +1338,7 @@ def run(args: argparse.Namespace) -> int:
         for reader in readers.values():
             reader.stop()
         meta["ended_at"] = round(position, 2)
-        meta["echo"] = transcriber.echo_delays
-        state.meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _save_meta(state, meta, transcriber, language)
     return 0
 
 
@@ -1203,8 +1384,13 @@ def cmd_mark(args: argparse.Namespace) -> int:
     """Record that something matters: a marked passage, a comment, or both."""
     from .config import load_config
 
-    state = current_state(load_config())
+    cfg = load_config()
+    state = current_state(cfg)
+    meta = state.read_meta()
     text = " ".join(args.text).strip()
+    if args.kind == "todo" and not text:
+        print('A task needs its line: mark todo "<the task>"', file=sys.stderr)
+        return 1
     selection = None
     if not args.no_selection:
         try:
@@ -1232,10 +1418,52 @@ def cmd_mark(args: argparse.Namespace) -> int:
             "text": selection.text.strip(),
         }
         where = f"{format_time(selection.start)}–{format_time(selection.end)}"
-    with state.marks.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    # A mark made in a meeting is the person's input and goes to the archive.
+    # One made in a replay is a try-out and stays with the run.
+    in_meeting = meta.get("mode") == "live" and bool(meta.get("session"))
+    if in_meeting:
+        from . import marks
+
+        written = marks.write_mark(meta["session"], event)
+    else:
+        with state.marks.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
     print(f"Recorded {args.kind} {where}." + (f" Text: {text}" if text else ""))
+    if args.kind != "todo":
+        return 0
+    if not in_meeting:
+        print("This is a replay, so the task is not sent to the inbox.")
+        return 0
+    try:
+        print(_task_to_inbox(cfg, meta["session"], text, written.stem))
+    except Exception as error:
+        print(f"The task is recorded, but the inbox was not written: {type(error).__name__}: {error}", file=sys.stderr)
+        return 1
     return 0
+
+
+def _task_to_inbox(cfg, session: str, text: str, mark_name: str) -> str:
+    """Put a task marked in the meeting in the person's inbox, linked to the summary.
+
+    The summary does not exist yet. Its name is known from the session, so
+    the link is written now and leads somewhere once the summary is made.
+    """
+    from hugin import inbox as hugin_inbox
+
+    from .inbox import link_label
+    from .pipeline import summary_md_path
+
+    if not hugin_inbox.enabled(cfg):
+        return "The inbox is off (no gtd_path in the config), so the task is only recorded."
+    suggestion = hugin_inbox.Suggestion(
+        key=f"meeting:{session}:{mark_name}",
+        text=text,
+        link_target=summary_md_path(session).stem,
+        link_label=link_label(session, cfg.language),
+    )
+    if not hugin_inbox.add(cfg, [suggestion]):
+        return "The inbox already had it."
+    return f"In the inbox: {hugin_inbox.format_line(suggestion)}"
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1248,11 +1476,44 @@ def cmd_status(args: argparse.Namespace) -> int:
     running = bool(pid) and meta.get("ended_at") is None and Path(f"/proc/{pid}").exists()
     now = state.session_time_now()
     print(f"Run: {state.name} ({meta.get('mode', '?')}, speed {meta.get('speed', '?')})")
+    if meta.get("model"):
+        print(f"Language: {meta.get('language') or 'not followed'}, model {meta['model']}")
     print(f"State: {'running' if running else 'stopped'}" + (f", meeting time {format_time(now)}" if now is not None else ""))
     print(f"Note: {state.note}")
     print(f"Segments: {len(blocks)}" + (f", last ends {format_time(blocks[-1]['end'])}" if blocks else ""))
-    marks = state.marks.read_text(encoding="utf-8").count("\n") if state.marks.exists() else 0
-    print(f"Marks: {marks} ({state.marks})")
+    if meta.get("mode") == "live" and meta.get("session"):
+        from . import marks as meeting_marks
+
+        print(f"Marks: {len(meeting_marks.mark_files(meta['session']))} ({meeting_marks.session_dir(meta['session'])})")
+    else:
+        count = state.marks.read_text(encoding="utf-8").count("\n") if state.marks.exists() else 0
+        print(f"Marks: {count} ({state.marks})")
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    """Remove the runs that are over: their notes and their state."""
+    from . import pipeline
+    from .config import load_config
+
+    cfg = load_config()
+    names: set[str] = set()
+    if cfg.live_state_dir.is_dir():
+        names |= {path.name for path in cfg.live_state_dir.iterdir() if path.is_dir()}
+    if cfg.live_note_dir.is_dir():
+        names |= {path.stem for path in cfg.live_note_dir.glob("*live-*.md")}
+    for name in sorted(names):
+        if pipeline.live_run_is_going(name):
+            print(f"{name}: still going, left alone")
+            continue
+        if name.startswith("live-") and not pipeline.transcript_md_path(name.removeprefix("live-")).exists():
+            # Until the meeting has a transcript of record, this is the only one.
+            print(f"{name}: no transcript of the meeting yet, left alone")
+            continue
+        removed = pipeline.remove_live_run(name)
+        print(f"{name}: removed {len(removed)} files")
+    if not names:
+        print("Nothing to clean.")
     return 0
 
 
@@ -1265,7 +1526,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--speed", type=float, default=1.0, help="1 is real time, 0 is as fast as it goes (default 1)")
     p.add_argument("--start", default="0", help="Where to start, as seconds or [h:]mm:ss")
     p.add_argument("--duration", default="", help="How much to play, as seconds or [h:]mm:ss")
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--language", default="auto", help="auto follows the language as the meeting goes (default), or one language code for all of it")
+    p.add_argument("--model", default="", help="One model whatever is spoken (default: the model for the language)")
     p.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--out", default="", help="Write the note and the state here, and leave the current run alone")
     p.add_argument("--max-speech", type=float, default=MAX_SPEECH_S, help="Longest unbroken stretch, in seconds, before it is split")
@@ -1278,7 +1540,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("session", nargs="?", default="", help="Session id (default: the one being recorded)")
     p.add_argument("--open", action="store_true", help="Open the note in Obsidian")
     p.add_argument("--restart", action="store_true", help="Write the note from the start even if an earlier run left one")
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--language", default="auto", help="auto follows the language as the meeting goes (default), or one language code for all of it")
+    p.add_argument("--model", default="", help="One model whatever is spoken (default: the model for the language)")
     p.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--out", default="", help="Write the note and the state here, and leave the current run alone")
     p.add_argument("--max-speech", type=float, default=MAX_SPEECH_S, help="Longest unbroken stretch, in seconds, before it is split")
@@ -1295,7 +1558,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("selection", help="Print what is selected in the live note in Obsidian, with its time range")
     p.set_defaults(func=cmd_selection)
 
-    p = sub.add_parser("mark", help="Record a mark or a comment for the summariser")
+    p = sub.add_parser("mark", help="Record a mark or a comment for the summariser; a todo also goes to the inbox")
     p.add_argument("kind", choices=MARK_KINDS)
     p.add_argument("text", nargs="*")
     p.add_argument("--no-selection", action="store_true", help="Do not attach what is selected")
@@ -1303,6 +1566,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="The current run, its note and how far it has come")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser(
+        "clean",
+        help="Remove the notes and state of runs that are over: replays, and meetings that have their transcript",
+    )
+    p.set_defaults(func=cmd_clean)
     return parser
 
 

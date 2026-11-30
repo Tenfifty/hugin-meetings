@@ -15,6 +15,7 @@ from hugin.prompts import resolve_prompt
 
 from . import context as meeting_context
 from . import inbox as meeting_inbox
+from . import marks as meeting_marks
 from .cli_utils import resolve_transcript_md
 from .config import load_config
 from .pipeline import extract_timestamp, project_page_path, summary_md_path
@@ -72,22 +73,48 @@ def _load_project_context_block(page_text: str) -> str:
     return path.read_text(encoding="utf-8").strip().replace("{{project_page}}", page_text.strip())
 
 
-def build_prompt(transcript_text: str, project_page: Path | None = None) -> str:
-    """The summary prompt, the project page's context block if any, then the transcript.
+def _load_marks_block(marks: list[dict]) -> str:
+    cfg = load_config()
+    path = resolve_prompt(
+        base="summary_marks",
+        language=cfg.language,
+        explicit=None,
+        package_dir=_PROMPTS_DIR,
+    )
+    text = path.read_text(encoding="utf-8").strip()
+    text = text.replace("{{user_name}}", cfg.user_name or ("användaren" if cfg.language == "sv" else "the user"))
+    # Last, so nothing the person wrote is taken for a placeholder.
+    return text.replace("{{marks}}", meeting_marks.render(marks, cfg.language))
+
+
+def build_prompt(
+    transcript_text: str, project_page: Path | None = None, marks: list[dict] | None = None
+) -> str:
+    """The summary prompt, the project page's context block if any, the marks if any, then the transcript.
 
     The page is there to understand the meeting, not as a source; the block in
-    ``prompts/summary_project_context_*.md`` says so. Without a page the
-    prompt is exactly what it was before the page existed.
+    ``prompts/summary_project_context_*.md`` says so. The marks are what the
+    person marked and wrote during the meeting (``marks.py``); they say what
+    matters, not what was said, and ``prompts/summary_marks_*.md`` says so.
+    Without a page and without marks the prompt is exactly what it was before
+    either existed.
     """
     parts = [_load_prompt()]
     if project_page is not None:
         parts.append(_load_project_context_block(project_page.read_text(encoding="utf-8")))
+    if marks:
+        parts.append(_load_marks_block(marks))
     parts.append(f"Transcript:\n\n{transcript_text}")
     return "\n\n".join(parts)
 
 
-def summarize_remote(model_id: str, transcript_text: str, project_page: Path | None = None) -> str:
-    prompt = build_prompt(transcript_text, project_page)
+def summarize_remote(
+    model_id: str,
+    transcript_text: str,
+    project_page: Path | None = None,
+    marks: list[dict] | None = None,
+) -> str:
+    prompt = build_prompt(transcript_text, project_page, marks)
 
     print(f"  Running {load_config().llm.provider} with model: {model_id}")
     # A provider failure used to print a line and write an empty summary,
@@ -113,17 +140,24 @@ def process_transcript(model_key: str, md_path: Path):
 
     transcript_text = md_path.read_text()
     project_page = verified_project_page(ts)
+    marks = meeting_marks.read_marks(ts) if ts else []
 
     print(f"  Summarizing: {md_path.name}")
     if project_page is not None:
         print(f"  Project context: {project_page.name}")
-    summary = summarize_remote(model_key, transcript_text, project_page)
+    if marks:
+        print(f"  Marks from the meeting: {len(marks)}")
+    summary = summarize_remote(model_key, transcript_text, project_page, marks)
 
     out_path.write_text(summary + "\n")
     print(f"  Wrote {out_path}")
     # Which page the summary saw, so one made without a page, or before the
     # page changed, can be told apart from one made with it.
-    meeting_context.record_applied(ts, summary_project_page=str(project_page) if project_page else "")
+    meeting_context.record_applied(
+        ts,
+        summary_project_page=str(project_page) if project_page else "",
+        summary_marks=len(marks),
+    )
     # What the user took on in the meeting goes to their inbox as suggestions.
     meeting_inbox.suggest_safely(ts, out_path)
 

@@ -27,6 +27,11 @@ RECORDING_DIR = load_config().recording_dir
 # State / cache directories
 WAV_CACHE_DIR = load_config().wav_cache_dir
 TRANSCRIPT_JSON_DIR = load_config().transcript_json_dir
+# The live transcript (live.py): one directory per run, and its note.
+LIVE_STATE_DIR = load_config().live_state_dir
+LIVE_NOTE_DIR = load_config().live_note_dir
+# What a person marked during a meeting (marks.py): write-once archive.
+MARKS_DIR = load_config().marks_dir
 
 # Project/customer matching. Projects dir may be None if not configured.
 # Internal naming retains "CUSTOMERS_" for on-disk backward compatibility;
@@ -408,6 +413,53 @@ def _raw_part_sort_key(path: Path) -> int:
     return part.part if part else 0
 
 
+def live_run_name(session_id: str) -> str:
+    """The live run that followed the recording of this session."""
+    return f"live-{session_id}"
+
+
+def live_run_paths(name: str) -> list[Path]:
+    """The note of one live run and the files it keeps in its state directory."""
+    paths = [LIVE_NOTE_DIR / f"{name}.md"]
+    directory = LIVE_STATE_DIR / name
+    if directory.is_dir():
+        paths += sorted(path for path in directory.iterdir() if path.is_file())
+    return [path for path in paths if path.exists()]
+
+
+def live_run_is_going(name: str) -> bool:
+    """True while the process that writes the run is alive and has not finished."""
+    meta = LIVE_STATE_DIR / name / "meta.json"
+    try:
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    pid = data.get("pid")
+    return bool(pid) and data.get("ended_at") is None and Path(f"/proc/{pid}").exists()
+
+
+def remove_live_run(name: str) -> list[Path]:
+    """Remove a live run's note and state. A run that is still going is left alone.
+
+    The live transcript is working material for the meeting itself. What a
+    person put into it, the marks, is in the archive (``marks.py``) and is not
+    touched here.
+    """
+    if live_run_is_going(name):
+        return []
+    removed: list[Path] = []
+    for path in live_run_paths(name):
+        path.unlink(missing_ok=True)
+        removed.append(path)
+    directory = LIVE_STATE_DIR / name
+    if directory.is_dir() and not any(directory.iterdir()):
+        directory.rmdir()
+    pointer = LIVE_STATE_DIR / "current"
+    if removed and pointer.is_file() and pointer.read_text(encoding="utf-8").strip() == name:
+        pointer.unlink()
+    return removed
+
+
 def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
     """Return timestamp-scoped files that make up a meeting entry."""
     paths: list[Path] = []
@@ -427,6 +479,10 @@ def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
     add(context_path(rec.timestamp))
     add(transcript_md_path(rec.timestamp))
     add(summary_md_path(rec.timestamp))
+    for path in sorted(MARKS_DIR.rglob(f"mark-{rec.timestamp}-*.json")):
+        add(path)
+    for path in live_run_paths(live_run_name(rec.timestamp)):
+        add(path)
 
     return [path for path in paths if path.exists()]
 
@@ -439,6 +495,9 @@ def delete_meeting_entry(rec: MeetingStatus) -> list[Path]:
             raise RuntimeError(f"Refusing to delete directory: {path}")
         path.unlink(missing_ok=True)
         deleted.append(path)
+    live_dir = LIVE_STATE_DIR / live_run_name(rec.timestamp)
+    if live_dir.is_dir() and not any(live_dir.iterdir()):
+        live_dir.rmdir()
     return deleted
 
 

@@ -43,6 +43,9 @@ class DeleteMeetingEntryTests(unittest.TestCase):
             patch.object(pipeline, "TRANSCRIPT_DIR", self.transcript_dir),
             patch.object(pipeline, "SUMMARY_DIR", self.summary_dir),
             patch.object(pipeline, "CUSTOMERS_DIR", self.customers_dir),
+            patch.object(pipeline, "LIVE_STATE_DIR", self.base / "state" / "live"),
+            patch.object(pipeline, "LIVE_NOTE_DIR", self.base / "live"),
+            patch.object(pipeline, "MARKS_DIR", self.base / "archive" / "marks"),
         ]
         for patcher in self.patchers:
             patcher.start()

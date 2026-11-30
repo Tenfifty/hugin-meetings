@@ -11,6 +11,11 @@ items were things he had written down himself the same day, none of them in
 the summary's words. If that call fails, every item is written and the failure
 is reported, since a duplicate costs less than a lost commitment.
 
+A task the user marked during the meeting (``marks.py``, kind ``todo``) is not
+handled here: ``live.py`` put it in the inbox when it was made. Here it only
+counts among the user's own lines, so the summary's version of the same
+commitment is not suggested beside it.
+
 This runs right after the summary is written. The summary's text is final
 then: the link stage only adds the project link, and it never runs for a
 meeting without a verified project, which can hold commitments all the same.
@@ -30,6 +35,7 @@ from hugin.llm import run_prompt
 from hugin.prompts import resolve_prompt
 
 from . import context as meeting_context
+from . import marks as meeting_marks
 from . import pipeline
 from .config import load_config
 
@@ -156,10 +162,16 @@ def parse_covered(answer: str, count: int) -> set[int]:
     return {n - 1 for n in numbers}
 
 
-def covered_indexes(items: list[str], gtd_path: Path) -> set[int]:
-    """Which items the user's own lines already cover. Raises if the model cannot say."""
+def covered_indexes(items: list[str], gtd_path: Path, own_lines: list[str] | None = None) -> set[int]:
+    """Which items the user's own lines already cover. Raises if the model cannot say.
+
+    ``own_lines`` are lines of the user's that the GTD file may no longer
+    show as open: what they marked as a task during the meeting went to the
+    inbox then, and can have been ticked off since.
+    """
     cfg = load_config()
     gtd_lines = open_lines(gtd_path)
+    gtd_lines += [f"- [ ] {line}" for line in own_lines or [] if not any(line in have for have in gtd_lines)]
     journal_day = latest_journal_day(cfg.journal_path)
     if not gtd_lines and not journal_day:
         return set()
@@ -189,7 +201,7 @@ def suggest_from_summary(ts: str, summary_path: Path) -> str | None:
 
     note = ""
     try:
-        covered = covered_indexes([s.text for s in fresh], gtd_path)
+        covered = covered_indexes([s.text for s in fresh], gtd_path, meeting_marks.todo_texts(ts))
     except Exception as exc:  # reported below and in the result, never dropped
         covered = set()
         note = f", check against own lines failed ({type(exc).__name__}: {exc})"

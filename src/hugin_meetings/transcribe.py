@@ -32,8 +32,10 @@ from .pipeline import (
     SPEAKER_RE,
     audio_duration,
     extract_timestamp,
+    live_run_name,
     parse_raw_audio_part,
     raw_audio_session,
+    remove_live_run,
     scan_in_progress_parts,
     scan_raw_audio_sessions,
     transcript_json_path,
@@ -1184,6 +1186,11 @@ def process_session(session_id: str, do_diarize: bool = True):
 
     out_md.write_text(format_transcript(session_entries, session_id))
     print(f"  Wrote {out_md}")
+
+    # The transcript of record exists, so the live one has done its work.
+    removed = remove_live_run(live_run_name(session_id))
+    if removed:
+        print(f"  Removed the live transcript of the meeting ({len(removed)} files)")
 
     meeting_context.record_applied(
         session_id, language=language, whisper_model=whisper_model_for(language),
