@@ -170,6 +170,17 @@ def build_ffmpeg_recording_command(
         "24k",
         "-application",
         "voip",
+        # Write each Ogg page (a second of audio) to the file as it is made.
+        # Without this ffmpeg kept the audio in its own buffer: nothing was on
+        # disk half a minute into a recording (2026-11-29), so a crash lost
+        # what the buffer held and the live transcriber had nothing to read.
+        "-flush_packets",
+        "1",
+        # A page every 200 ms instead of every second: the live transcriber
+        # then gets the audio 0.2 s after it was recorded instead of 1.4 s.
+        # The file grows by 3.5 % (both measured 2026-11-30).
+        "-page_duration",
+        "200000",
         str(output_path),
     ]
 

@@ -25,6 +25,7 @@ from hugin_meetings.config import load_config
 _cfg = load_config()
 
 AUDIO_TUI_BIN = resolve_sibling_bin("hugin-meet-tui")
+LIVE_BIN = resolve_sibling_bin("hugin-meet-live")
 USER_SHELL = os.environ.get("SHELL") or "/usr/bin/zsh"
 
 AUDIO_DIR = _cfg.raw_audio_dir
@@ -35,6 +36,9 @@ STATE_DIR = _cfg.recorder_state_dir
 # (or meetings.journal_path) to enable; otherwise the feature is silently skipped.
 JOURNAL_PATH = _cfg.journal_path
 REMINDER_STATE_PATH = STATE_DIR / "recorder-reminders.json"
+LIVE_LOG_DIR = _cfg.state_dir / "logs" / "live"
+# The start prompt's third answer: record, with the live transcript.
+RESPONSE_LIVE = 1
 SEGMENT_MINUTES = recording.DEFAULT_SEGMENT_MINUTES
 PENDING_REFRESH_SECONDS = 10
 REMINDER_CHECK_SECONDS = 30
@@ -80,6 +84,7 @@ class AudioRecorder:
         self.journal_monitor = None
         self.journal_reload_timer = None
         self.segment_timer = None
+        self.live_process = None
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             "hugin-recorder",
@@ -97,6 +102,10 @@ class AudioRecorder:
     @property
     def is_recording(self):
         return self.session.recording
+
+    @property
+    def is_live(self):
+        return self.live_process is not None and self.live_process.poll() is None
 
     def _load_reminder_state(self):
         return meeting_schedule.load_reminder_state(REMINDER_STATE_PATH)
@@ -171,7 +180,7 @@ class AudioRecorder:
         if changed:
             self._save_reminder_state()
 
-    def _start_recording(self, meeting_key=None):
+    def _start_recording(self, meeting_key=None, live=False):
         if self.is_recording:
             return
 
@@ -196,6 +205,52 @@ class AudioRecorder:
             self._clear_recording_meeting()
             self._maybe_associate_current_recording(datetime.now())
         self._update_icon()
+        if live:
+            self._start_live()
+
+    def _start_live(self):
+        """Start the live transcript for the recording that is going on.
+
+        A process of its own: it loads a speech model, which has no place in
+        the tray, and whatever happens to it the recording goes on. It follows
+        the parts as they are written, from the first one, so starting it late
+        loses nothing. It ends by itself when the recording does, once it has
+        read the last part, which is why stopping a recording does not stop it.
+        """
+        session_id = self.session.session_id
+        if not session_id or self.is_live:
+            return
+        try:
+            LIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with (LIVE_LOG_DIR / f"{session_id}.log").open("ab") as log_file:
+                self.live_process = subprocess.Popen(
+                    [LIVE_BIN, "run", session_id, "--open"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            logging.info("Started live transcript for %s (pid %d)", session_id, self.live_process.pid)
+        except Exception:
+            logging.exception("Failed to start the live transcript")
+            self.live_process = None
+            self.status_item.set_label("Could not start the live transcript")
+        self._update_live_item()
+
+    def _stop_live(self):
+        if self.is_live:
+            logging.info("Stopping live transcript (pid %d)", self.live_process.pid)
+            self.live_process.send_signal(signal.SIGINT)
+        self._update_live_item()
+
+    def _update_live_item(self):
+        if not self.is_recording:
+            label = "Start Live Recording"
+        elif self.is_live:
+            label = "Stop Live Transcript"
+        else:
+            label = "Start Live Transcript"
+        self.live_item.set_label(label)
 
     def _stop_recording(self):
         if not self.is_recording:
@@ -210,6 +265,7 @@ class AudioRecorder:
         self.toggle_item.set_label("Start Recording")
         self._clear_recording_meeting()
         self._update_icon()
+        self._update_live_item()
 
     def _rotate_segment(self):
         try:
@@ -259,6 +315,18 @@ class AudioRecorder:
         return True
 
     def _prompt_yes_no(self, title, text, secondary, timeout_seconds=None):
+        response = self._prompt(title, text, secondary, timeout_seconds=timeout_seconds)
+        return response == Gtk.ResponseType.YES
+
+    def _prompt(
+        self,
+        title,
+        text,
+        secondary,
+        buttons=(("No", Gtk.ResponseType.NO), ("Yes", Gtk.ResponseType.YES)),
+        timeout_seconds=None,
+    ):
+        """Ask, and return the response id of the button that was clicked."""
         dialog = Gtk.MessageDialog(
             transient_for=None,
             flags=0,
@@ -276,11 +344,8 @@ class AudioRecorder:
         # alone are not enough, since Wayland may ignore them.
         dialog.set_accept_focus(False)
         dialog.set_focus_on_map(False)
-        dialog.add_buttons(
-            "No", Gtk.ResponseType.NO,
-            "Yes", Gtk.ResponseType.YES,
-        )
-        for response_id in (Gtk.ResponseType.NO, Gtk.ResponseType.YES):
+        for label, response_id in buttons:
+            dialog.add_button(label, response_id)
             dialog.get_widget_for_response(response_id).set_can_focus(False)
         dialog.connect("key-press-event", lambda *_: True)
         # An unanswered dialog holds a nested main loop, which stalls every
@@ -302,7 +367,7 @@ class AudioRecorder:
             if expiry:
                 GLib.source_remove(expiry)
             dialog.destroy()
-        return response == Gtk.ResponseType.YES
+        return response
 
     def _maybe_associate_current_recording(self, now):
         meeting = meeting_schedule.associate_current_recording(
@@ -326,15 +391,22 @@ class AudioRecorder:
             return
 
         logging.info("Prompting to start recording for %s", meeting.title)
-        should_record = self._prompt_yes_no(
+        response = self._prompt(
             "Start recording?",
             f'Record "{meeting.title}" now?',
             f"Scheduled time: {meeting.time_label}",
+            buttons=(
+                ("No", Gtk.ResponseType.NO),
+                ("Yes", Gtk.ResponseType.YES),
+                ("Yes, live", RESPONSE_LIVE),
+            ),
             timeout_seconds=meeting_schedule.seconds_until_start_prompt_expires(
                 meeting, now
             ),
         )
         self._mark_prompted("start", meeting.key)
+        live = response == RESPONSE_LIVE
+        should_record = live or response == Gtk.ResponseType.YES
         if not should_record or self.is_recording:
             return
 
@@ -342,14 +414,14 @@ class AudioRecorder:
         # only tag the recording with the meeting while that is still true.
         answered_at = datetime.now()
         if meeting_schedule.start_reminder_is_current(meeting, answered_at):
-            self._start_recording(meeting.key)
+            self._start_recording(meeting.key, live=live)
         else:
             logging.info(
                 "Start prompt for %s answered at %s, too late to associate",
                 meeting.title,
                 answered_at.strftime("%H:%M:%S"),
             )
-            self._start_recording()
+            self._start_recording(live=live)
 
     def _check_stop_reminders(self, now):
         self._maybe_associate_current_recording(now)
@@ -403,6 +475,12 @@ class AudioRecorder:
         self.toggle_item.connect("activate", self._on_toggle)
         menu.append(self.toggle_item)
 
+        # Idle: record with the live transcript. Recording: turn the live
+        # transcript on or off; it can be turned on at any point.
+        self.live_item = Gtk.MenuItem(label="Start Live Recording")
+        self.live_item.connect("activate", self._on_live)
+        menu.append(self.live_item)
+
         self.status_item = Gtk.MenuItem(label="Idle")
         self.status_item.set_sensitive(False)
         menu.append(self.status_item)
@@ -439,6 +517,18 @@ class AudioRecorder:
             logging.exception("Failed to toggle recording")
             self.status_item.set_label("Error while toggling recording")
 
+    def _on_live(self, _):
+        try:
+            if not self.is_recording:
+                self._start_recording(live=True)
+            elif self.is_live:
+                self._stop_live()
+            else:
+                self._start_live()
+        except Exception:
+            logging.exception("Failed to toggle the live transcript")
+            self.status_item.set_label("Error while toggling the live transcript")
+
     def _update_icon(self):
         if self.is_recording:
             self.indicator.set_icon_full("media-record", "Recording")
@@ -470,7 +560,10 @@ class AudioRecorder:
                 parts.append(f"Mic {self.session.mic.elapsed_str()}")
             if self.session.system.recording:
                 parts.append(f"Sys {self.session.system.elapsed_str()}")
+            if self.is_live:
+                parts.append("Live")
             self.status_item.set_label(" | ".join(parts) if parts else "Idle")
+            self._update_live_item()
             self.pending_item.set_label(f"Pending pipeline: {self.pending_count}")
             self.next_meeting_item.set_label(f"Next meeting: {self._next_meeting_label()}")
             self._update_icon()

@@ -29,6 +29,19 @@ def test_ffmpeg_keeps_its_banner_and_progress_out_of_the_log(tmp_path) -> None:
     assert command[-1] == str(tmp_path / "out.opus")
 
 
+def test_ffmpeg_writes_the_part_to_disk_as_it_records(tmp_path) -> None:
+    # live.py follows the part while it is written, and a crash should cost
+    # seconds of a meeting, not minutes.
+    command = recording.build_ffmpeg_recording_command(
+        source="mic-source", output_path=tmp_path / "out.opus"
+    )
+    flag = command.index("-flush_packets")
+    assert command[flag + 1] == "1"
+    assert flag > command.index("-i")  # an output option
+    page = command.index("-page_duration")
+    assert command[page + 1] == "200000" and page > command.index("-i")
+
+
 def test_a_stopped_part_moves_into_the_archive(tmp_path) -> None:
     track = make_track(tmp_path)
 
