@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "Hugin",
+  "version": "0.1.0",
+  "description": "Logs a meeting tab (Google Meet, Teams on the web) for hugin-meetings. Prototype.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo2wL3KEr2wdnCcHI40sYdE9oGWqHLeHh1zh6jkNHStgYMlAT2E6Eng/24DJpr+d4ocWc6h427iKuSww5x+3U0jIx8/jk59ejCI7DlTMxn4M76L8RKY/41jT8cIBRcRnhxF0nTFtAXBMSYtTvHOkp5G0IM9vVa2Efts95G7eP+fiC6R1FUgDkbAzcCIQhyW1YcgBsfuuwSzFtZ/xHijowuvA4mVLW+gGX67hOBfYE9Nf0jI41q7/Fts0WtM2cZTHYiY2p/XxMfXuPmk9WlMuSBQQDFhb+ivfqjnVB9DHb+Td6uFe5BkHZcW8ba3d211b5djTUOGDp+DxsuUCuD7dvCQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "storage",
+    "webNavigation"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://teams.cloud.microsoft/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "Hugin: click to log this meeting",
+    "default_icon": {
+      "16": "icons/raven-16.png",
+      "32": "icons/raven-32.png",
+      "48": "icons/raven-48.png",
+      "128": "icons/raven-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/raven-16.png",
+    "48": "icons/raven-48.png",
+    "128": "icons/raven-128.png"
+  }
+}

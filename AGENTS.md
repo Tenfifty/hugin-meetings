@@ -144,6 +144,12 @@ A frontend's job is narrow: **record, and show state**. It does not run the
 pipeline — it hands off to the TUI, which drives transcription/summarization.
 `frontends/gnome/` is the reference implementation of exactly this surface.
 
+`frontends/chrome/` is not a recorder: a prototype extension (raven icon) that
+logs a Meet or Teams tab, DOM snapshots, mutations, participants and shared-screen
+frames, through a native-messaging host into `~/out/hugin-tab/`. It does not talk
+to the recorder yet; that coupling (end of meeting, attendees, speaker timeline)
+waits until real meetings show which signals hold. See its README.
+
 1. Record via `hugin_meetings.recording` — `RecordingSession(audio_dir=cfg.raw_audio_dir, recording_dir=cfg.recording_dir)`
    with `start()` / `stop()` / `rotate()`. It builds the `ffmpeg` command,
    writes each part into `recording_dir` and moves it to its archive path
