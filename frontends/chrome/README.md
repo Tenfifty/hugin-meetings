@@ -1,6 +1,6 @@
 # Hugin for Chrome (prototype)
 
-Logs a Google Meet tab for hugin-meetings. Click the raven in a Meet tab to
+Logs a Google Meet or Teams tab for hugin-meetings. Click the black bird in a Meet or Teams tab to
 start, click again to stop; closing the tab or leaving Meet also stops it.
 Not yet connected to the recorder: this phase collects raw data from real
 meetings so the extractors (who speaks, who is present, when the call ends)
@@ -43,4 +43,5 @@ A Meet tab that was open before the extension was loaded needs a reload.
 - `extension/content.js`: what is read from the Meet page; tuning constants
   at the top
 - `host/hugin_meet_tab_host.py`: the native host, standard library only
+- `make_icons.py`: renders `extension/icons/`: the black bird emoji on a light purple disc
 - `tests/`: host tests (`pytest frontends/chrome/tests`)

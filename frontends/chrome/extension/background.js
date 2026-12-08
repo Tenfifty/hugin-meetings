@@ -1,6 +1,6 @@
 // Hugin service worker: one native-messaging port per logged tab.
 //
-// Clicking the raven starts or stops logging the tab. Chrome starts the
+// Clicking the black bird starts or stops logging the tab. Chrome starts the
 // native host (host/hugin_meet_tab_host.py) when the port opens, and the
 // host writes everything under ~/out/hugin-tab/<session>/. The port also
 // keeps this worker alive; if Chrome restarts it anyway, the session ids

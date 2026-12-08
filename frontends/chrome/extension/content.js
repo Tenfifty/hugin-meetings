@@ -1,5 +1,5 @@
 // Hugin content script for Google Meet and Teams on the web. Idle until the
-// raven is clicked. On Teams it runs in every frame (the meeting stage may
+// black bird is clicked. On Teams it runs in every frame (the meeting stage may
 // sit in an iframe); records from a frame other than the top one carry
 // `frame` with that frame's URL. Structure and screenshots are Meet's; on
 // Teams only the raw DOM and mutations mean anything yet.

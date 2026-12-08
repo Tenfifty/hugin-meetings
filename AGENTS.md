@@ -144,7 +144,7 @@ A frontend's job is narrow: **record, and show state**. It does not run the
 pipeline — it hands off to the TUI, which drives transcription/summarization.
 `frontends/gnome/` is the reference implementation of exactly this surface.
 
-`frontends/chrome/` is not a recorder: a prototype extension (raven icon) that
+`frontends/chrome/` is not a recorder: a prototype extension (black bird icon) that
 logs a Meet or Teams tab, DOM snapshots, mutations, participants and shared-screen
 frames, through a native-messaging host into `~/out/hugin-tab/`. It does not talk
 to the recorder yet; that coupling (end of meeting, attendees, speaker timeline)
