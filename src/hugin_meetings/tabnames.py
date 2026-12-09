@@ -368,7 +368,9 @@ def name_session(session_id: str, entries: list[dict]) -> tuple[list[dict], dict
         return entries, None
     report = match(entries, clocks, timelines, exclude_names=always_candidate_names())
     report["timelines"] = [t.tab for t in timelines]
-    report["answers"] = {}
+    # David's answers outlive a new transcription: a yes was enrolled
+    # already, and a no means never ask again.
+    report["answers"] = dict((load_report(session_id) or {}).get("answers") or {})
     return apply_names(entries, report["names"]), report
 
 

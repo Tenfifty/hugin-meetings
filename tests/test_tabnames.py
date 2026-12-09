@@ -148,3 +148,13 @@ def test_rewriting_names_keeps_the_calendar_block():
     assert "- Event: Sync" in out
     assert "sys:Fredrik" in out and "SPEAKER_2" not in out
     assert tabnames.keep_header_blocks("", new) == new
+
+
+def test_a_new_transcription_keeps_davids_answers(monkeypatch):
+    monkeypatch.setattr(tabnames, "part_clocks", lambda s: [])
+    monkeypatch.setattr(tabnames, "session_timelines", lambda s, c: [type("T", (), {"tab": "t1"})()])
+    monkeypatch.setattr(tabnames, "always_candidate_names", lambda: [])
+    monkeypatch.setattr(tabnames, "match", lambda *a, **k: {"labels": {}, "names": {}, "questions": []})
+    monkeypatch.setattr(tabnames, "load_report", lambda s: {"answers": {"sys:Fredrik Bergroth": "enrolled"}})
+    _, report = tabnames.name_session("20261209-110545", [])
+    assert report["answers"] == {"sys:Fredrik Bergroth": "enrolled"}
