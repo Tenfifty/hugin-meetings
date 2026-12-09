@@ -317,7 +317,14 @@ def embed_waveform_segments(waveform, segments: list[dict], emb_model, device: s
 
 
 def session_audio_path(session_id: str, channel: str, tmp_dir: Path) -> Path | None:
-    """One channel of a session as a single file: the part itself, or its parts concatenated."""
+    """One channel of a session as a single file: the part itself, or its parts concatenated.
+
+    The mic of a part that has an echo of sys is the echo-cancelled one, as
+    transcription hears it (``echo.cancel_echo``): speaker naming compares
+    against that, so a profile learnt from the raw mic of a call through the
+    speakers would sit beside what it is compared with. A cancelled part has
+    the raw part's length, so segment times are unchanged.
+    """
     from .pipeline import raw_audio_session
 
     session = raw_audio_session(session_id)
@@ -327,8 +334,12 @@ def session_audio_path(session_id: str, channel: str, tmp_dir: Path) -> Path | N
     parts = session.mic_parts if channel == "mic" else session.sys_parts
     if not parts:
         return None
+    if channel == "mic":
+        parts = [_echo_cancelled_part(p, session.sys_parts, tmp_dir) for p in parts]
     if len(parts) == 1:
         return parts[0]
+    if any(p.suffix == ".wav" for p in parts):
+        return _concat_pcm(parts, tmp_dir / f"{channel}-{session_id}.wav")
 
     output_path = tmp_dir / f"{channel}-{session_id}.opus"
     list_path = tmp_dir / f"{channel}-{session_id}.txt"
@@ -344,6 +355,35 @@ def session_audio_path(session_id: str, channel: str, tmp_dir: Path) -> Path | N
         text=True,
     )
     return output_path
+
+
+def _echo_cancelled_part(mic_part: Path, sys_parts: list[Path], tmp_dir: Path) -> Path:
+    """The part's echo-cancelled mic in tmp_dir, or the part itself without an echo or a sys part."""
+    from .echo import cancel_echo
+    from .pipeline import parse_raw_audio_part
+
+    info = parse_raw_audio_part(mic_part)
+    sys_part = next(
+        (p for p in sys_parts if (i := parse_raw_audio_part(p)) is not None and info is not None and i.part == info.part),
+        None,
+    )
+    if sys_part is None:
+        return mic_part
+    out = tmp_dir / f"{mic_part.stem}.aec.wav"
+    report = cancel_echo(mic_part, sys_part, out)
+    if report is None:
+        return mic_part
+    print(f"  {mic_part.name}: echo cancelled for enrollment, {report.describe()}", flush=True)
+    return out
+
+
+def _concat_pcm(parts: list[Path], out: Path) -> Path:
+    import soundfile as sf
+
+    from .echo import SR, load_pcm
+
+    sf.write(out, np.concatenate([load_pcm(p) for p in parts]), SR, subtype="PCM_16")
+    return out
 
 
 class PyannoteEmbedder:

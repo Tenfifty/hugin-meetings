@@ -19,6 +19,17 @@ those two days, constant within a session to 0.3 ms. It is measured per part
 with GCC-PHAT and the reference shifted to lead its echo by ``LEAD_MS``. No
 confident peak means no echo (headphones): the mic is transcribed as it is.
 
+The delay is not always constant within a part, though: the output path is
+sometimes reconfigured early in a call (2026-12-07 13:05: 224 ms for the
+first 30 s, then 256 ms; 2026-11-13: 172 ms for minutes against a median of
+315 ms). With one delay for the part the reference then trails its echo,
+which AEC3 cannot cancel, and the far end leaks into the mic transcript
+(46 words in those 30 s). So the delay is followed over the part in
+``TRACK_WINDOW_S`` windows, and the reference shifted in steps
+(``delay_track``): a step needs ``STEP_MS`` of change held for
+``TRACK_PERSIST`` windows, so the ±6 ms flicker between two close peaks and
+single wild windows move nothing.
+
 The raw recordings are never changed; the cancelled mic is a temporary WAV.
 """
 
@@ -38,6 +49,10 @@ WINDOW_S, HOP_S = 20.0, 60.0
 MIN_PEAK = 8.0              # GCC-PHAT peak over its median: an echo path
 MIN_ECHO_WINDOWS = 3
 MIN_REF_RMS = 1e-3
+TRACK_WINDOW_S = 10.0
+TRACK_MIN_PEAK = 20.0
+STEP_MS = 10.0
+TRACK_PERSIST = 2           # windows in a row a new delay must hold
 
 
 @dataclass
@@ -46,10 +61,15 @@ class EchoReport:
     echo_windows: int
     active_windows: int
     spread_ms: float
+    # (sample, delay_ms) from where each delay holds; filled by cancel_echo.
+    steps: tuple[tuple[int, float], ...] = ()
 
     def describe(self) -> str:
-        return (f"echo delay {self.delay_ms:.1f} ms (spread {self.spread_ms:.1f} ms) "
+        text = (f"echo delay {self.delay_ms:.1f} ms (spread {self.spread_ms:.1f} ms) "
                 f"in {self.echo_windows}/{self.active_windows} windows")
+        if len(self.steps) > 1:
+            text += ", followed in steps: " + ", ".join(f"{d:.0f} ms from {s / SR:.0f} s" for s, d in self.steps)
+        return text
 
 
 def load_pcm(path: Path) -> np.ndarray:
@@ -108,6 +128,46 @@ def align_reference(ref: np.ndarray, length: int, delay_ms: float) -> np.ndarray
     return np.pad(ref, (0, max(0, length - len(ref))))[:length].astype(np.float32)
 
 
+def delay_track(mic: np.ndarray, ref: np.ndarray, start_ms: float) -> list[tuple[int, float]]:
+    """The echo delay as steps, (sample, delay_ms), the first at sample 0.
+
+    Windows where the far end is silent or the peak is weak say nothing.
+    The track starts at the first windows' delay (``start_ms`` without any)
+    and steps to a new one only when it differs by ``STEP_MS`` in
+    ``TRACK_PERSIST`` windows in a row, the step placed at the first.
+    """
+    win = int(TRACK_WINDOW_S * SR)
+    n = min(len(mic), len(ref))
+    seen: list[tuple[int, float]] = []
+    for start in range(0, n - win + 1, win):
+        r = ref[start:start + win]
+        if np.sqrt(np.mean(r ** 2)) < MIN_REF_RMS:
+            continue
+        lag, peak = _gcc_phat(mic[start:start + win], r, int(MAX_DELAY_S * SR))
+        if peak >= TRACK_MIN_PEAK and lag >= 0:
+            seen.append((start, lag / SR * 1000))
+    if not seen:
+        return [(0, start_ms)]
+    first = [d for _, d in seen[:TRACK_PERSIST]]
+    current = float(np.median(first)) if all(abs(d - first[0]) < STEP_MS for d in first) else start_ms
+    steps = [(0, current)]
+    for i in range(len(seen) - TRACK_PERSIST + 1):
+        run = [d for _, d in seen[i:i + TRACK_PERSIST]]
+        if all(abs(d - current) >= STEP_MS for d in run) and max(run) - min(run) < STEP_MS:
+            current = float(np.median(run))
+            steps.append((seen[i][0], current))
+    return steps
+
+
+def align_reference_track(ref: np.ndarray, length: int, steps: list[tuple[int, float]]) -> np.ndarray:
+    """align_reference with the delay changing at each step."""
+    out = np.zeros(length, np.float32)
+    bounds = [s for s, _ in steps[1:]] + [length]
+    for (start, delay_ms), end in zip(steps, bounds):
+        out[start:end] = align_reference(ref, length, delay_ms)[start:end]
+    return out
+
+
 def run_aec3(mic: np.ndarray, ref: np.ndarray) -> np.ndarray:
     """WebRTC AEC3 over the whole track, reference and mic frame by frame."""
     from livekit import rtc
@@ -135,7 +195,9 @@ def cancel_echo(mic_path: Path, sys_path: Path, out_path: Path) -> EchoReport | 
     report = measure_echo(mic, ref)
     if report is None:
         return None
-    cleaned = run_aec3(mic, align_reference(ref, len(mic), report.delay_ms))
+    steps = delay_track(mic, ref, report.delay_ms)
+    report.steps = tuple(steps)
+    cleaned = run_aec3(mic, align_reference_track(ref, len(mic), steps))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(out_path, cleaned, SR, subtype="PCM_16")
     return report
