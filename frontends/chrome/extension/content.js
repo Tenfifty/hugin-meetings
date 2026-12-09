@@ -59,6 +59,8 @@
     "Tillbaka till startskärmen", "Gå med igen",
   ];
   const PRESENTING_RE = /^(.+?) \((Presenting|Presenterar)[^)]*\)$/;
+  // Teams' wording for someone sharing is not seen yet (2026-12-09): guesses.
+  const TEAMS_PRESENTING_RE = /^(.+?) (is presenting|is sharing|presenterar|delar (sin )?skärm)/i;
 
   // Meet's audio-level meter (seen 2026-12-09): an element with this jsname
   // whose class holds one of these tokens. Only SILENT is known for certain;
@@ -272,7 +274,8 @@
       if (el.matches('[data-requested-participant-id]')) p.tile = true;
     }
     const lines = (document.body?.innerText || "").split("\n").map((l) => l.trim());
-    const presenting = [...new Set(lines.map((l) => l.match(PRESENTING_RE)?.[1]).filter(Boolean))];
+    const presentingRe = IS_MEET ? PRESENTING_RE : TEAMS_PRESENTING_RE;
+    const presenting = [...new Set(lines.map((l) => l.match(presentingRe)?.[1]).filter(Boolean))];
     const endHits = END_TEXTS.filter((t) => lines.includes(t));
     const videos = [...document.querySelectorAll("video")].map((v) => {
       const r = v.getBoundingClientRect();
@@ -351,6 +354,16 @@
         push(`state_${key}`, { value: s[key] });
       }
     }
+  }
+
+  // Meet names the presenter in its "(Presenting)" text. On Teams, the
+  // text if it has one, else the tile the shared screen sits in (a guess:
+  // a remote share has not been seen yet).
+  function presenterOf(video) {
+    const named = JSON.parse(lastState.presenting || "[]");
+    if (named.length || IS_MEET) return named;
+    const tile = teamsTileName(video.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+    return tile ? [tile] : [];
   }
 
   function presentationVideo() {
@@ -437,7 +450,7 @@
     let bin = "";
     for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     sendRecord({ type: "shot", t, w: video.videoWidth, h: video.videoHeight,
-      vs_saved: round(vsSaved), presenting: JSON.parse(lastState.presenting || "[]"), jpeg_b64: btoa(bin) });
+      vs_saved: round(vsSaved), presenting: presenterOf(video), jpeg_b64: btoa(bin) });
   }
 
   function guarded(name, fn) {

@@ -5,7 +5,10 @@ changed (``frontends/chrome``); the host keeps them in the tab's debug dump,
 ``~/out/hugin-tab/<tab>/shots/<epoch ms>.jpg``. When a recording is
 transcribed, the frames of the tabs that overlap it are copied to
 ``~/out/hugin-meetings/shots/<session>/HH-MM-SS.jpg``, named by the same
-clock as the transcript's ``[HH:MM:SS]``, with an ``index.md`` beside them.
+clock as the transcript's ``[HH:MM:SS]``, each with its text as read by
+tesseract (``HH-MM-SS.txt``, Swedish and English) and an ``index.md`` that
+lists time, file, who presented (Meet's "(Presenting)" name when the frame
+was taken) and the start of the text.
 The summary links the directory, so a later discussion of the meeting can
 look at what was on screen when something was said.
 
@@ -19,10 +22,13 @@ link to its summary if the summary has none.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +36,9 @@ from . import tabs
 
 SHOT_NAME_RE = re.compile(r"^(\d+)(?:-\d+)?\.jpg$")
 INDEX_NAME = "index.md"
+OCR_LANGUAGES = "swe+eng"
+OCR_WORKERS = 4  # of 8 physical cores; tesseract itself is held to one thread each
+INDEX_EXCERPT = 100
 
 
 def shots_root() -> Path:
@@ -45,18 +54,53 @@ class Shot:
     source: Path
     epoch: float
     tab: str
+    presenting: tuple[str, ...] = ()
 
 
 def tab_shots(tab: str, debug_dir: Path | None = None) -> list[Shot]:
     folder = (debug_dir or tabs.debug_dir()) / tab / "shots"
     if not folder.is_dir():
         return []
+    presenting = shot_presenters(folder.parent / "events.jsonl")
     out = []
     for path in sorted(folder.iterdir()):
         m = SHOT_NAME_RE.match(path.name)
         if m:
-            out.append(Shot(path, int(m.group(1)) / 1000, tab))
+            out.append(Shot(path, int(m.group(1)) / 1000, tab, presenting.get(path.name, ())))
     return out
+
+
+def shot_presenters(events: Path) -> dict[str, tuple[str, ...]]:
+    """Who was presenting when each frame was taken, by file name, from the host's log."""
+    out: dict[str, tuple[str, ...]] = {}
+    if not events.exists():
+        return out
+    with events.open(encoding="utf-8") as fh:
+        for line in fh:
+            if '"shot"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if record.get("type") == "shot" and record.get("file"):
+                out[Path(record["file"]).name] = tuple(record.get("presenting") or ())
+    return out
+
+
+def ocr(image: Path) -> str:
+    """The text tesseract reads in an image; raises when tesseract fails."""
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    done = subprocess.run(
+        ["tesseract", str(image), "stdout", "-l", OCR_LANGUAGES],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    return done.stdout.strip()
+
+
+def excerpt(text: str) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= INDEX_EXCERPT else flat[: INDEX_EXCERPT - 1] + "…"
 
 
 def meeting_time(epoch: float, clocks, total_seconds: float) -> float | None:
@@ -99,8 +143,10 @@ def export_session(session_id: str, *, debug_dir: Path | None = None) -> tuple[P
     if not placed:
         return None
     target.mkdir(parents=True)
-    placed.sort(key=lambda p: p[0])
-    lines = [f"# Screenshots {session_id}", ""]
+    # The host names a second frame of the same millisecond <t>-1.jpg; it
+    # comes after <t>.jpg, which sorts after it by name.
+    placed.sort(key=lambda p: (p[0], len(p[1].source.name), p[1].source.name))
+    copies = []
     for t, shot in placed:
         name = stamp(t).replace(":", "-")
         dest = target / f"{name}.jpg"
@@ -112,9 +158,38 @@ def export_session(session_id: str, *, debug_dir: Path | None = None) -> tuple[P
             os.link(shot.source, dest)
         except OSError:
             shutil.copy2(shot.source, dest)
-        lines.append(f"- [{stamp(t)}] {dest.name}  (tab {shot.tab})")
+        copies.append((t, shot, dest))
+    texts = read_texts([dest for _, _, dest in copies])
+    lines = [f"# Screenshots {session_id}", ""]
+    for (t, shot, dest), text in zip(copies, texts):
+        if text is not None:
+            dest.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
+        who = ", ".join(shot.presenting) or "presenter unknown"
+        lines.append(f"- [{stamp(t)}] {dest.name}, {who}, tab {shot.tab}")
+        if text:
+            lines.append(f"  > {excerpt(text)}")
     (target / INDEX_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target, len(placed)
+
+
+def read_texts(images: list[Path]) -> list[str | None]:
+    """OCR of each image, None for one that failed; without tesseract, all None (and said so)."""
+    if not images:
+        return []
+    if shutil.which("tesseract") is None:
+        print("  Warning: tesseract is not installed, screenshots get no text", file=sys.stderr)
+        return [None] * len(images)
+
+    def one(image: Path) -> str | None:
+        try:
+            return ocr(image)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            detail = getattr(exc, "stderr", "") or exc
+            print(f"  Warning: OCR failed for {image.name}: {str(detail).strip()}", file=sys.stderr)
+            return None
+
+    with ThreadPoolExecutor(OCR_WORKERS) as pool:
+        return list(pool.map(one, images))
 
 
 def export_safely(session_id: str) -> None:
@@ -135,7 +210,7 @@ def session_shot_files(session_id: str) -> list[Path]:
     target = session_shots_dir(session_id)
     if not target.is_dir():
         return []
-    return sorted(p for p in target.iterdir() if p.suffix == ".jpg" or p.name == INDEX_NAME)
+    return sorted(p for p in target.iterdir() if p.suffix in (".jpg", ".txt") or p.name == INDEX_NAME)
 
 
 def summary_link_line(session_id: str, language: str) -> str | None:

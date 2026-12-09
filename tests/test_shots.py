@@ -32,6 +32,11 @@ def setup(tmp_path, monkeypatch):
         (folder / f"{ms}.jpg").write_bytes(b"jpeg")
     (folder / "2154000-1.jpg").write_bytes(b"jpeg")  # same millisecond, second frame
     (folder / "notes.txt").write_text("not a shot")
+    (debug / TAB / "events.jsonl").write_text(
+        '{"type": "shot", "t": 2154000, "presenting": ["Ada Lovelace"], "file": "shots/2154000.jpg"}\n'
+        '{"type": "meter", "t": 2154001, "pid": "p/1", "on": true}\n'
+    )
+    monkeypatch.setattr(shots, "ocr", lambda image: f"Prognos\n\nrad för {image.stem}")
     monkeypatch.setenv("HUGIN_SHOTS_DIR", str(tmp_path / "shots"))
     monkeypatch.setattr(tabnames, "part_clocks", lambda s: CLOCKS)
     monkeypatch.setattr(tabnames, "recording_span", lambda s, c: (1000.0, 1900.0))
@@ -44,9 +49,14 @@ def test_export_names_frames_by_meeting_time(setup):
     names = sorted(p.name for p in target.iterdir())
     # 1_800_000 ms falls in the pause and is left out.
     assert count == 4
-    assert names == ["00-00-00.jpg", "00-10-10.jpg", "00-12-34.jpg", "00-12-34_2.jpg", "index.md"]
+    assert names == [
+        "00-00-00.jpg", "00-00-00.txt", "00-10-10.jpg", "00-10-10.txt",
+        "00-12-34.jpg", "00-12-34.txt", "00-12-34_2.jpg", "00-12-34_2.txt", "index.md",
+    ]
+    assert (target / "00-12-34.txt").read_text() == "Prognos\n\nrad för 00-12-34\n"
     index = (target / "index.md").read_text()
-    assert "- [00:12:34] 00-12-34.jpg  (tab 20261209-100404-abc-defg-hij)" in index
+    assert "- [00:12:34] 00-12-34.jpg, Ada Lovelace, tab 20261209-100404-abc-defg-hij\n  > Prognos rad för 00-12-34" in index
+    assert "- [00:00:00] 00-00-00.jpg, presenter unknown," in index
 
 
 def test_a_second_export_leaves_no_stale_frames(setup):
@@ -91,3 +101,34 @@ def test_deleting_the_meeting_takes_its_frames(setup):
     pipeline.delete_meeting_entry(rec)
     assert not target.exists()
     assert (setup / TAB / "shots" / "1000500.jpg").exists()  # the source stays
+
+
+def test_a_failed_ocr_leaves_the_frame_without_text(setup, monkeypatch, capsys):
+    import subprocess
+
+    def fail(image):
+        raise subprocess.CalledProcessError(1, "tesseract", stderr="Error in pixReadStream")
+
+    monkeypatch.setattr(shots, "ocr", fail)
+    target, count = shots.export_session(SESSION, debug_dir=setup)
+    assert count == 4 and not list(target.glob("*.txt"))
+    assert "OCR failed for 00-00-00.jpg: Error in pixReadStream" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not __import__("shutil").which("tesseract"), reason="tesseract not installed")
+def test_tesseract_reads_swedish_and_english(tmp_path):
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("RGB", (900, 160), "white")
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 40)
+    except OSError:
+        pytest.skip("no TrueType font")
+    draw.text((20, 20), "Beläggningsprognos för året", fill="black", font=font)
+    draw.text((20, 90), "Occupancy forecast", fill="black", font=font)
+    path = tmp_path / "slide.png"
+    image.save(path)
+    text = shots.ocr(path)
+    assert "Beläggningsprognos för året" in text
+    assert "Occupancy forecast" in text

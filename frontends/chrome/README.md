@@ -12,9 +12,13 @@ stops. The pipeline then uses the tab's timeline to find the calendar event
 by its meeting code, to let the people in the meeting be named by voice, and
 to name the remaining speakers from the meters (`hugin_meetings/tabnames.py`,
 dry run: `hugin-meet-tabnames <recording>`). Transcription files the shared
-screen's frames by meeting time under `~/out/hugin-meetings/shots/<recording>/`
+screen's frames by meeting time under `~/out/hugin-meetings/shots/<recording>/`,
+each with its text read by tesseract (Swedish and English) in a `.txt` beside
+it and an `index.md` with time, presenter and the start of the text
 (`hugin_meetings/shots.py`, again: `hugin-meet-shots <recording>`), and the
-summary links them.
+summary links them. Each `shot` record names who presented: Meet's
+"(Presenting)" text; on Teams a guess, "X is presenting"-like text or the tile
+the shared screen sits in (0.1.3).
 
 Teams (0.1.2, from one guest-client meeting on 2026-12-09): the meeting code
 comes from the URL (`/meet/<digits>`, or `meetingCode` in the guest
