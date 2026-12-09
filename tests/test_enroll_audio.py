@@ -33,6 +33,9 @@ def test_enrollment_hears_the_mic_as_transcription_does(tmp_path, monkeypatch):
         return echo.EchoReport(250.0, 3, 3, 0.3)
 
     monkeypatch.setattr(echo, "cancel_echo", fake_cancel)
+    from hugin_meetings import transcribe
+
+    monkeypatch.setattr(transcribe, "is_silent", lambda path: False)
     out = speakers.session_audio_path("20261209-110545", "mic", tmp_path)
     assert calls == [("mic-20261209-110545-p01.opus", "sys-20261209-110545-p01.opus"),
                      ("mic-20261209-110545-p02.opus", "sys-20261209-110545-p02.opus")]
@@ -46,3 +49,14 @@ def test_sys_is_never_echo_cancelled(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "raw_audio_session", lambda s: SimpleNamespace(mic_parts=[], sys_parts=sys_))
     monkeypatch.setattr(echo, "cancel_echo", lambda *a: (_ for _ in ()).throw(AssertionError("called")))
     assert speakers.session_audio_path("20261209-110545", "sys", tmp_path) == sys_[0]
+
+
+def test_a_silent_sys_part_leaves_the_mic_raw_as_transcription_does(tmp_path, monkeypatch):
+    from hugin_meetings import transcribe
+
+    mic = [write(tmp_path / "mic-20261203-100015-p01.opus", 0.5)]
+    sys_ = [write(tmp_path / "sys-20261203-100015-p01.opus", 0.0)]
+    monkeypatch.setattr(pipeline, "raw_audio_session", lambda s: SimpleNamespace(mic_parts=mic, sys_parts=sys_))
+    monkeypatch.setattr(transcribe, "is_silent", lambda path: True)
+    monkeypatch.setattr(echo, "cancel_echo", lambda *a: (_ for _ in ()).throw(AssertionError("called")))
+    assert speakers.session_audio_path("20261203-100015", "mic", tmp_path) == mic[0]

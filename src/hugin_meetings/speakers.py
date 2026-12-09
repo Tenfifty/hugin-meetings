@@ -369,6 +369,12 @@ def _echo_cancelled_part(mic_part: Path, sys_parts: list[Path], tmp_dir: Path) -
     )
     if sys_part is None:
         return mic_part
+    # Transcription skips a silent sys part, and so its echo cancellation
+    # (a meeting in a room); enrollment must hear the same mic.
+    from .transcribe import is_silent
+
+    if is_silent(sys_part):
+        return mic_part
     out = tmp_dir / f"{mic_part.stem}.aec.wav"
     report = cancel_echo(mic_part, sys_part, out)
     if report is None:
