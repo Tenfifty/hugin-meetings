@@ -422,6 +422,23 @@ def describe(report: dict) -> list[str]:
     return lines
 
 
+def keep_header_blocks(old: str, new: str) -> str:
+    """``new``'s turns under ``old``'s head.
+
+    The head (title and the blocks later stages write there, such as the
+    calendar metadata) runs up to the first turn; a rewrite that kept only
+    format_transcript's output lost the calendar block, and the tray then
+    showed the meeting as unprocessed.
+    """
+    def split(text: str) -> tuple[str, str]:
+        i = text.find("\n**[")
+        return (text, "") if i < 0 else (text[: i + 1], text[i + 1 :])
+
+    head, _ = split(old)
+    _, body = split(new)
+    return head + body if old and body else new
+
+
 def main() -> int:
     from .pipeline import transcript_json_path, transcript_md_path
     from .transcribe import format_transcript
@@ -443,7 +460,9 @@ def main() -> int:
     print("\n".join(describe(report)))
     if args.apply:
         path.write_text(json.dumps(named, indent=2, ensure_ascii=False))
-        transcript_md_path(args.session).write_text(format_transcript(named, args.session))
+        md = transcript_md_path(args.session)
+        new = format_transcript(named, args.session)
+        md.write_text(keep_header_blocks(md.read_text() if md.exists() else "", new))
         print(f"Wrote {path} and {write_report(args.session, report)}")
     return 0
 

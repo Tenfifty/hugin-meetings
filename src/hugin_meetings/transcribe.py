@@ -14,6 +14,7 @@ import copy
 from contextlib import contextmanager
 import gc
 import json
+import math
 import os
 import re
 import site
@@ -644,7 +645,39 @@ def diarize(audio_path: Path, result: dict, device: str, diarizer_model) -> dict
         return {**result, "segments": [], "word_segments": []}
     diarization = _segments_to_df(segments)
     print(f"    sortformer output speakers={diarization['speaker'].nunique()}", flush=True)
-    return assign_word_speakers(diarization, result)
+    result = assign_word_speakers(diarization, result)
+    return attach_to_nearest_turn(result, list(zip(diarization["start"], diarization["end"], diarization["speaker"])))
+
+
+# A segment that overlaps no turn takes the nearest turn's label when it is
+# this close. Alignment can put a sentence's words a second or two outside the
+# voice (2026-12-09: "Jag tror ju fortfarande..." aligned 0.9 s before David's
+# turn), and in a room the windows of distant voices collapse to slivers next
+# to their turn. whisperx's fill_nearest has no limit and would give a "Tack."
+# written on echo 450 s from anyone to the nearest speaker.
+ATTACH_GAP_S = 2.0
+
+
+def attach_to_nearest_turn(result: dict, turns: list[tuple[float, float, str]]) -> dict:
+    """Label the segments no turn overlaps with the nearest turn within ATTACH_GAP_S.
+
+    They are marked ``speaker_attached`` so that neither speaker naming nor
+    enrollment takes their audio for the speaker's voice.
+    """
+    attached = 0
+    for seg in result.get("segments", []):
+        if seg.get("speaker") or not turns:
+            continue
+        gap, speaker = min(
+            (max(start - seg["end"], seg["start"] - end, 0.0), label) for start, end, label in turns
+        )
+        if gap <= ATTACH_GAP_S:
+            seg["speaker"] = speaker
+            seg["speaker_attached"] = True
+            attached += 1
+    if attached:
+        print(f"    Attached {attached} segment(s) outside every turn to a turn within {ATTACH_GAP_S:.0f} s", flush=True)
+    return result
 
 
 AMBIGUITY_GAP = 0.1  # reject if gap between best and second-best < this
@@ -862,23 +895,77 @@ def _dedup_echo(mic_entries: list[dict], sys_entries: list[dict]) -> list[dict]:
     return kept
 
 
-# Whisper writes stock words ("Tack.", "Så.", "Ja.") or nothing over the
-# mic's noise floor, worst on the echo-cancelled track of a call through the
-# speakers: on 2026-12-09 most of a meeting's 64 mic segments were such, none
-# louder than 11 dB over the floor, while David's shortest real "Ja." reached
-# 14 dB. Only short texts are dropped: a longer one on a quiet stretch was
-# real speech with its words aligned off.
-MIC_VOICE_DB = 12.0
+# Whisper writes stock words ("Tack.", "Så.", "Ja.", "Musik") or nothing
+# over what echo cancellation leaves of the far end, and Sortformer rightly
+# finds no voice there: over 17 calls (2026-11-20 to 12-09) 421 mic segments
+# overlapped no turn, about 95 % of them written while the far end talked,
+# with a cosine to David of 0.1 against his 0.67. What was still unknown
+# after attach_to_nearest_turn is dropped when it is empty, short or under
+# the far end's speech. Named segments are never dropped: an earlier level
+# rule (+12 dB over the floor for texts of two words or less) also took real
+# "Ja." from people far from the mic in a room.
 MIC_DROP_MAX_WORDS = 2
+FAR_END_COVER = 0.5
+MIC_VOICE_DB = 12.0
 LEVEL_FRAME_S = 0.1
 
 
-def drop_voiceless_mic_segments(entries: list[dict], mic_audio: Path) -> list[dict]:
-    """Drop empty mic segments, and those of at most two words with no voice in them.
+def _covered_fraction(start: float, end: float, spans: list[tuple[float, float]]) -> float:
+    if end <= start:
+        return 0.0
+    covered, cursor = 0.0, start
+    for a, b in sorted(spans):
+        a, b = max(a, cursor), min(b, end)
+        if b > a:
+            covered += b - a
+            cursor = b
+    return covered / (end - start)
 
-    Voice energy is a 100 ms frame ``MIC_VOICE_DB`` over the track's noise
-    floor (its 20th percentile). What is dropped is printed.
+
+def drop_mic_hallucinations(entries: list[dict], mic_audio: Path, *, echo_cancelled: bool) -> list[dict]:
+    """Drop empty mic segments, and unknown ones that are no one's speech.
+
+    With echo cancellation (a call through the speakers) an unknown segment
+    goes when it has at most two words or the far end (sys segments) covers
+    half of it. Without it (a room, or headphones) only an unknown short
+    text with no voice in the mic (a 100 ms frame ``MIC_VOICE_DB`` over the
+    track's 20th percentile) goes. What is dropped is printed.
     """
+    sys_spans = [(e["start"], e["end"]) for e in entries if e.get("channel") == "sys"]
+    levels = None
+    kept, dropped = [], []
+    for e in entries:
+        if e.get("channel") != "mic":
+            kept.append(e)
+            continue
+        short = len(e["text"].split()) <= MIC_DROP_MAX_WORDS
+        if not e["text"].strip():
+            drop = True
+        elif e.get("speaker", "unknown") != "unknown":
+            drop = False
+        elif echo_cancelled:
+            drop = short or _covered_fraction(e["start"], e["end"], sys_spans) >= FAR_END_COVER
+        elif short:
+            if levels is None:
+                levels = _frame_levels(mic_audio)
+            db, floor = levels
+            a = int(e["start"] / LEVEL_FRAME_S)
+            window = db[a : max(a + 1, math.ceil(e["end"] / LEVEL_FRAME_S))]
+            drop = not len(window) or float(window.max()) < floor + MIC_VOICE_DB
+        else:
+            drop = False
+        (dropped if drop else kept).append(e)
+    if dropped:
+        print(
+            f"    Dropped {len(dropped)} mic segment(s) that are no one's speech: "
+            + ", ".join(f"[{_fmt_time(e['start'])}] {e['text']!r}" for e in dropped),
+            flush=True,
+        )
+    return kept
+
+
+def _frame_levels(mic_audio: Path):
+    """dB per LEVEL_FRAME_S frame of the track, and its noise floor (20th percentile)."""
     import numpy as np
 
     from .echo import SR, load_pcm
@@ -887,30 +974,9 @@ def drop_voiceless_mic_segments(entries: list[dict], mic_audio: Path) -> list[di
     hop = int(LEVEL_FRAME_S * SR)
     frames = pcm[: len(pcm) // hop * hop].reshape(-1, hop)
     if not len(frames):
-        return entries
+        return np.zeros(0), 0.0
     db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
-    floor = float(np.percentile(db, 20))
-    kept, dropped = [], []
-    for e in entries:
-        if e.get("channel") == "mic" and not e["text"].strip():
-            dropped.append(e)
-            continue
-        if e.get("channel") == "mic" and len(e["text"].split()) <= MIC_DROP_MAX_WORDS:
-            a = int(e["start"] / LEVEL_FRAME_S)
-            b = max(a + 1, int(np.ceil(e["end"] / LEVEL_FRAME_S)))
-            window = db[a:b]
-            if not len(window) or float(window.max()) < floor + MIC_VOICE_DB:
-                dropped.append(e)
-                continue
-        kept.append(e)
-    if dropped:
-        print(
-            f"    Dropped {len(dropped)} mic segment(s) with no voice in them "
-            f"(floor {floor:.1f} dB): "
-            + ", ".join(f"[{_fmt_time(e['start'])}] {e['text']!r}" for e in dropped),
-            flush=True,
-        )
-    return kept
+    return db, float(np.percentile(db, 20))
 
 
 def merge_channels(mic_result: dict, sys_result: dict | None) -> list[dict]:
@@ -923,6 +989,7 @@ def merge_channels(mic_result: dict, sys_result: dict | None) -> list[dict]:
             "text": seg["text"].strip(),
             "speaker": seg.get("speaker", "unknown"),
             "channel": "mic",
+            **({"speaker_attached": True} if seg.get("speaker_attached") else {}),
         })
 
     sys_entries = []
@@ -934,6 +1001,7 @@ def merge_channels(mic_result: dict, sys_result: dict | None) -> list[dict]:
                 "text": seg["text"].strip(),
                 "speaker": seg.get("speaker", "unknown"),
                 "channel": "sys",
+                **({"speaker_attached": True} if seg.get("speaker_attached") else {}),
             })
 
     # Remove mic echoes of remote speech
@@ -1113,7 +1181,9 @@ def process_part(
             )
 
         part_entries = merge_channels(results["mic"], results.get("sys"))
-        part_entries = drop_voiceless_mic_segments(part_entries, tracks["mic"][0])
+        part_entries = drop_mic_hallucinations(
+            part_entries, tracks["mic"][0], echo_cancelled=aec_path is not None,
+        )
         return _relabel_anonymous_entries(
             part_entries, part_index=part_index, use_part_suffix=use_part_suffix,
         )
@@ -1243,6 +1313,10 @@ def process_session(session_id: str, do_diarize: bool = True):
             tmp_path.unlink(missing_ok=True)
 
     session_entries = name_from_tab(session_id, session_entries)
+    # The shared screen's frames, filed by the transcript's clock.
+    from . import shots as meeting_shots
+
+    meeting_shots.export_safely(session_id)
 
     out_json.write_text(json.dumps(session_entries, indent=2, ensure_ascii=False))
     print(f"  Wrote {out_json}")

@@ -1,8 +1,9 @@
 // Hugin service worker: one native-messaging port per logged tab.
 //
 // Clicking the black bird starts or stops logging the tab. Chrome starts the
-// native host (host/hugin_meet_tab_host.py) when the port opens, and the
-// host writes everything under ~/out/hugin-tab/<session>/. The port also
+// native host (hugin-meet-tabhost, from the hugin-meetings package) when the
+// port opens; it writes the debug dump under ~/out/hugin-tab/<session>/ and
+// the timeline and link file the recorder reads. The port also
 // keeps this worker alive; if Chrome restarts it anyway, the session ids
 // survive in storage.session and the next event from the tab reopens the
 // port with a "resume" record, so the gap shows in the log.
@@ -34,14 +35,36 @@ function pad(n) {
   return String(n).padStart(2, "0");
 }
 
+// Teams' meeting id: /meet/<digits> in a join link, or meetingCode in the
+// base64 JSON `coords` parameter of the guest launcher
+// (light-meetings/launch?...&coords=...). The signed-in client's URL is not
+// known to carry it.
+function teamsCode(u) {
+  const direct = u.pathname.match(/\/meet\/(\d{6,20})/);
+  if (direct) return direct[1];
+  const coords = u.searchParams.get("coords");
+  if (!coords) return null;
+  try {
+    const code = String(JSON.parse(atob(coords)).meetingCode || "");
+    return /^\d{6,20}$/.test(code) ? code : null;
+  } catch (e) {
+    console.warn("[hugin] unreadable Teams coords:", e.message);
+    return null;
+  }
+}
+
 function newSessionId(url) {
   const d = new Date();
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
     `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   const u = new URL(url);
-  const code = u.hostname === "meet.google.com"
-    ? (u.pathname.match(/^\/([a-z]{3}-[a-z]{4}-[a-z]{3})/) || [])[1] || "meet"
-    : "teams";
+  let code;
+  if (u.hostname === "meet.google.com") {
+    code = (u.pathname.match(/^\/([a-z]{3}-[a-z]{4}-[a-z]{3})/) || [])[1] || "meet";
+  } else {
+    const teams = teamsCode(u);
+    code = teams ? `teams-${teams}` : "teams";
+  }
   return `${stamp}-${code}`;
 }
 

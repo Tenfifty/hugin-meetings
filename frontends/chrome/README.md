@@ -9,10 +9,23 @@ starts the tray if it is not running, the tray starts a recording (or joins
 the one going), asks no stop questions while the tab is live, and stops the
 recording with a notification when Meet shows its end screen or the session
 stops. The pipeline then uses the tab's timeline to find the calendar event
-by its Meet code, to let the people in the meeting be named by voice, and
+by its meeting code, to let the people in the meeting be named by voice, and
 to name the remaining speakers from the meters (`hugin_meetings/tabnames.py`,
-dry run: `hugin-meet-tabnames <recording>`). The end screen and the meters
-are read on Meet only; on Teams the tab still logs everything for debugging.
+dry run: `hugin-meet-tabnames <recording>`). Transcription files the shared
+screen's frames by meeting time under `~/out/hugin-meetings/shots/<recording>/`
+(`hugin_meetings/shots.py`, again: `hugin-meet-shots <recording>`), and the
+summary links them.
+
+Teams (0.1.2, from one guest-client meeting on 2026-12-09): the meeting code
+comes from the URL (`/meet/<digits>`, or `meetingCode` in the guest
+launcher's `coords`); the meters are each remote tile's speaking outline
+(`voice-level-stream-outline` gaining `vdi-frame-occlusion`, a 1 s clock with
+about 2 s of hangover), keyed by display name since Teams shows no
+participant id; the roster is the tiles (the People panel's markup is not
+known yet). There is no meter for your own tile, and tiles paged out of a
+big meeting have none. Shared screens are assumed to be a video outside a
+`data-stream-type="Video"` element; not yet seen, so `state_videos` logs the
+stream types.
 
 ## Install
 
@@ -33,7 +46,8 @@ whether the new code is running. Each session's `start` record carries it.
 
 ## What it writes
 
-One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>` (`teams` for Teams):
+One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
+`-teams-<meeting code>` (`-teams` when the URL shows none):
 
 - the timeline, the records below less the debug-only ones (`attr`, `text`,
   `children`, `mutation_summary`, `dom`, `shot_sample`, `state_videos`), in

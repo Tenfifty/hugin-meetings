@@ -252,6 +252,10 @@ def enrollable(segment: dict) -> bool:
     """Long enough, short enough and wordy enough to say who is speaking."""
     from .pipeline import is_backchannel
 
+    # Given its label by being near a turn, not by lying in one: its audio
+    # window may hold no voice, or someone else's (transcribe.attach_to_nearest_turn).
+    if segment.get("speaker_attached"):
+        return False
     duration = segment.get("end", 0.0) - segment.get("start", 0.0)
     if duration < MIN_SEGMENT_DURATION or duration > MAX_SEGMENT_DURATION:
         return False

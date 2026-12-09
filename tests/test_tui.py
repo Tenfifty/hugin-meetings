@@ -137,3 +137,47 @@ def test_reguessing_is_allowed_while_it_is_still_only_a_guess() -> None:
 
 def test_reguessing_is_allowed_when_there_is_no_context_at_all() -> None:
     assert AudioTui.reguess_would_discard_decision(make_status()) is False
+
+
+def test_enrollment_questions_are_all_asked_before_any_enrollment(monkeypatch) -> None:
+    """Enrolling takes seconds: the answers come first, the work after."""
+    from types import SimpleNamespace
+
+    from hugin_meetings import tabnames
+
+    events = []
+    tui = make_tui()
+    tui.postponed = set()
+    tui.refresh = lambda: None
+    a = SimpleNamespace(timestamp="20261209-110545", enroll_questions=[
+        {"label": "sys:SPEAKER_1", "name": "Ada"}, {"label": "sys:SPEAKER_2", "name": "Bo"}])
+    b = SimpleNamespace(timestamp="20261209-130021", enroll_questions=[
+        {"label": "sys:SPEAKER_0", "name": "Cy"}, {"label": "sys:SPEAKER_3", "name": "Di"}])
+    tui.recordings = [a, b]
+    answers = iter(["yes", "no", "yes", "later"])
+
+    def ask(_stdscr, rec, question, number, total):
+        events.append(("ask", question["name"]))
+        return next(answers)
+
+    def enroll(_stdscr, rec, questions):
+        events.append(("enroll", rec.timestamp, [q["name"] for q in questions]))
+        return True
+
+    tui.ask_enroll_question = ask
+    tui.enroll_from_questions = enroll
+    monkeypatch.setattr(tabnames, "record_answer",
+                        lambda ts, label, answer: events.append(("answer", ts, label, answer)))
+
+    tui.ask_enroll_questions(None)
+
+    assert events == [
+        ("ask", "Ada"), ("ask", "Bo"),
+        ("answer", "20261209-110545", "sys:SPEAKER_2", "declined"),
+        ("ask", "Cy"), ("ask", "Di"),
+        ("enroll", "20261209-110545", ["Ada"]),
+        ("answer", "20261209-110545", "sys:SPEAKER_1", "enrolled"),
+        ("enroll", "20261209-130021", ["Cy"]),
+        ("answer", "20261209-130021", "sys:SPEAKER_0", "enrolled"),
+    ]
+    assert tui.postponed == {("20261209-130021", "sys:SPEAKER_3")}

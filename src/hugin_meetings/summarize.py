@@ -18,6 +18,7 @@ from . import inbox as meeting_inbox
 from . import marks as meeting_marks
 from .cli_utils import resolve_transcript_md
 from .config import load_config
+from . import shots as meeting_shots
 from .pipeline import extract_timestamp, project_page_path, summary_md_path
 
 TRANSCRIPT_DIR = load_config().transcripts_dir
@@ -148,6 +149,10 @@ def process_transcript(model_key: str, md_path: Path):
     if marks:
         print(f"  Marks from the meeting: {len(marks)}")
     summary = summarize_remote(model_key, transcript_text, project_page, marks)
+    # Where the shared screen's frames are, by meeting time (``shots.py``).
+    shots_line = meeting_shots.summary_link_line(ts, load_config().language) if ts else None
+    if shots_line:
+        summary = summary.rstrip("\n") + "\n\n" + shots_line
 
     out_path.write_text(summary + "\n")
     print(f"  Wrote {out_path}")

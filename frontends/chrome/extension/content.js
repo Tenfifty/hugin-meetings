@@ -1,8 +1,7 @@
 // Hugin content script for Google Meet and Teams on the web. Idle until the
 // black bird is clicked. On Teams it runs in every frame (the meeting stage may
 // sit in an iframe); records from a frame other than the top one carry
-// `frame` with that frame's URL. Structure and screenshots are Meet's; on
-// Teams only the raw DOM and mutations mean anything yet.
+// `frame` with that frame's URL.
 //
 // Compact timelines on Meet, read off the People panel (2026-12-09: the
 // panel keeps its meters and names while Meet moves the tiles into its
@@ -11,6 +10,14 @@
 //   - roster: participants with name and microphone state, when it changes;
 //     panel=false says the list was closed, so a missing name is not a leave
 //   - visibility: the tab shown or hidden
+// Teams (seen 2026-12-09, the guest web client) has no People-panel meters:
+// each remote tile, div[data-tid="video-item-container-<Name>"], holds a
+// voice-level-stream-outline whose class gains vdi-frame-occlusion while the
+// person speaks (a 1 s clock, about 2 s of hangover). That becomes `meter`
+// with src "tile" and the display name as pid, and the tiles become `roster`
+// (panel=false: the People panel's markup is not known yet). Remote mute is
+// only a swapped icon; your own comes from the toolbar's mic button.
+//
 // These are what the extractors use. Under them the debug logging stays,
 // for Teams and for whatever Meet changes next:
 //   - the whole DOM every DOM_EVERY_MS (skipped when unchanged)
@@ -47,8 +54,8 @@
 
   const END_TEXTS = [
     "You left the meeting", "You've left the meeting", "The call has ended",
-    "Return to home screen", "Rejoin",
-    "Du lämnade mötet", "Du har lämnat mötet", "Samtalet har avslutats",
+    "Return to home screen", "Rejoin", "The meeting has ended", "This meeting has ended",
+    "Mötet har avslutats", "Du lämnade mötet", "Du har lämnat mötet", "Samtalet har avslutats",
     "Tillbaka till startskärmen", "Gå med igen",
   ];
   const PRESENTING_RE = /^(.+?) \((Presenting|Presenterar)[^)]*\)$/;
@@ -68,19 +75,32 @@
   // Written into the page by the Claude in Chrome extension; not Meet's.
   const IGNORED_ATTRS = new Set(["data-claude-in-chrome"]);
 
+  // Teams. The tile's data-tid carries the display name after this prefix.
+  const TEAMS_TILE_PREFIX = "video-item-container-";
+  const TEAMS_OUTLINE_TID = "voice-level-stream-outline";
+  const TEAMS_SPEAKING_CLASS = "vdi-frame-occlusion";
+  // First path of the microphone icon beside a tile's name: off, on.
+  const TEAMS_MIC_OFF_PATH = "M12 5v4.879";
+  const TEAMS_MIC_ON_PATH = "M10 13C11.6569";
+  const TEAMS_SELF_MIC_RE = /^(Unmute|Mute) mic|^(Slå på|Stäng av) mikrofon/;
+  const TEAMS_SHARING_RE = /^(Stop sharing|Sluta dela)$/;
+  // A call timer ("00:03", "01:02:14") changes the page every second.
+  const CLOCK_RE = /^\d{1,2}:\d{2}(:\d{2})?$/;
+  const CLOCK_IN_HTML_RE = />\d{1,2}:\d{2}(:\d{2})?</g;
+
   let session = null;
   let timers = [];
   let observer = null;
   let queue = [];
   let dropped = 0;
   let quietCounts = {};
-  let lastHtml = null;
   let lastState = {};
   let savedThumb = null;
   let prevThumb = null;
   let shotTimes = [];
   let meterLevels = {};
   let lastRoster = null;
+  let lastDomKey = null;
 
   const now = () => Date.now();
   const frame = window === window.top ? {} : { frame: location.href.slice(0, 300) };
@@ -119,7 +139,7 @@
     const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     if (!el) return {};
     const tile = el.closest("[data-participant-id]");
-    return {
+    const d = {
       tag: el.tagName.toLowerCase(),
       jsname: el.getAttribute("jsname"),
       cls: clip(el.getAttribute("class")),
@@ -128,11 +148,21 @@
       pid: tile ? tile.getAttribute("data-participant-id") : null,
       in_list: !!el.closest('[role="listitem"]'),
     };
+    if (!IS_MEET) {
+      d.tid = el.getAttribute("data-tid");
+      d.pid = teamsTileName(el.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+    }
+    return d;
   }
 
   // On Meet the signal should be in participant tiles and list items; on
   // Teams nobody knows yet, so everything is logged in full there.
   const IS_MEET = location.hostname === "meet.google.com";
+
+  function teamsTileName(tile) {
+    const tid = tile?.getAttribute("data-tid");
+    return tid && tid.startsWith(TEAMS_TILE_PREFIX) ? tid.slice(TEAMS_TILE_PREFIX.length) : null;
+  }
 
   function interesting(d, attr) {
     return !IS_MEET || d.pid !== null || d.in_list || (attr || "").startsWith("aria-");
@@ -161,10 +191,36 @@
     push("meter", { pid, src, level, on: level !== SILENT });
   }
 
+  // Teams: the speaking outline of one tile; called on its class changes
+  // and from the roster poll (a tile can appear already speaking).
+  function onTeamsOutline(el) {
+    if (el.getAttribute("data-tid") !== TEAMS_OUTLINE_TID) return;
+    const name = teamsTileName(el.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+    if (!name) return;
+    const on = el.classList.contains(TEAMS_SPEAKING_CLASS);
+    const key = `tile ${name}`;
+    if (meterLevels[key] === on) return;
+    meterLevels[key] = on;
+    push("meter", { pid: name, src: "tile", on });
+  }
+
+  // Noise that says nothing about the meeting: the call timer and <head>.
+  function noise(r) {
+    if (r.type === "characterData" && CLOCK_RE.test(r.target.data.trim())) return "clock";
+    if (document.head?.contains(r.target)) return `head:${r.type}`;
+    return null;
+  }
+
   function onMutations(records) {
     for (const r of records) {
       if (r.type === "attributes" && IGNORED_ATTRS.has(r.attributeName)) continue;
       if (IS_MEET && r.type === "attributes" && r.attributeName === "class") onMeterChange(r.target);
+      if (!IS_MEET && r.type === "attributes" && r.attributeName === "class") onTeamsOutline(r.target);
+      const quiet = noise(r);
+      if (quiet) {
+        quietCounts[quiet] = (quietCounts[quiet] || 0) + 1;
+        continue;
+      }
       const d = describe(r.target);
       if (!interesting(d, r.attributeName) && r.type !== "childList") {
         const key = r.type === "attributes" ? `attr:${r.attributeName}` : r.type;
@@ -197,10 +253,12 @@
     }
   }
 
+  // A page that differs only in its clock is not dumped again.
   function dumpDom() {
     const html = document.documentElement.outerHTML;
-    if (html === lastHtml) return;
-    lastHtml = html;
+    const key = html.replace(CLOCK_IN_HTML_RE, "><");
+    if (key === lastDomKey) return;
+    lastDomKey = key;
     sendRecord({ type: "dom", t: now(), ...frame, url: location.href, html });
   }
 
@@ -218,9 +276,15 @@
     const endHits = END_TEXTS.filter((t) => lines.includes(t));
     const videos = [...document.querySelectorAll("video")].map((v) => {
       const r = v.getBoundingClientRect();
-      return { w: Math.round(r.width), h: Math.round(r.height), vw: v.videoWidth, vh: v.videoHeight };
+      const stream = v.closest("[data-stream-type]")?.getAttribute("data-stream-type") || null;
+      return { w: Math.round(r.width), h: Math.round(r.height), vw: v.videoWidth, vh: v.videoHeight, stream };
     });
-    return { participants, presenting, ended: endHits, videos };
+    const state = { participants, presenting, ended: endHits, videos };
+    if (!IS_MEET) {
+      state.self_sharing = [...document.querySelectorAll("button")]
+        .some((b) => TEAMS_SHARING_RE.test((b.getAttribute("aria-label") || b.textContent || "").trim()));
+    }
+    return state;
   }
 
   function readRoster() {
@@ -242,8 +306,32 @@
     return { panel: rows.length > 0, people };
   }
 
+  function teamsMuted(tile) {
+    for (const path of tile.querySelectorAll("span.ui-icon path, svg path")) {
+      const d = path.getAttribute("d") || "";
+      if (d.startsWith(TEAMS_MIC_OFF_PATH)) return true;
+      if (d.startsWith(TEAMS_MIC_ON_PATH)) return false;
+    }
+    return null;
+  }
+
+  function readTeamsRoster() {
+    const people = {};
+    for (const tile of document.querySelectorAll(`[data-tid^="${TEAMS_TILE_PREFIX}"]`)) {
+      const name = teamsTileName(tile);
+      if (!name || people[name]) continue;
+      people[name] = { name, muted: teamsMuted(tile), tile: true };
+      for (const outline of tile.querySelectorAll(`[data-tid="${TEAMS_OUTLINE_TID}"]`)) onTeamsOutline(outline);
+    }
+    const mic = [...document.querySelectorAll("button[aria-label]")]
+      .map((b) => b.getAttribute("aria-label")).find((l) => TEAMS_SELF_MIC_RE.test(l)) || null;
+    // "Unmute mic" is offered while you are muted.
+    const self_muted = mic ? /^(Unmute|Slå på)/.test(mic) : null;
+    return { panel: false, people, self_muted };
+  }
+
   function pollRoster() {
-    const roster = readRoster();
+    const roster = IS_MEET ? readRoster() : readTeamsRoster();
     const json = JSON.stringify(roster);
     if (json === lastRoster) return;
     lastRoster = json;
@@ -267,12 +355,19 @@
 
   function presentationVideo() {
     // The shared screen is the one big video. Without someone presenting,
-    // a big video is usually a face, which is not worth keeping.
-    if (!lastState.presenting || lastState.presenting === "[]") return null;
+    // a big video is usually a face, which is not worth keeping. On Teams a
+    // camera sits in data-stream-type="Video"; a shared screen is assumed to
+    // be any other stream type (not yet seen: state_videos logs the types).
+    const teams = !IS_MEET;
+    if (!teams && (!lastState.presenting || lastState.presenting === "[]")) return null;
     let best = null;
     let bestArea = 0;
     for (const v of document.querySelectorAll("video")) {
       if (v.readyState < 2 || !v.videoWidth) continue;
+      if (teams) {
+        const stream = v.closest("[data-stream-type]")?.getAttribute("data-stream-type");
+        if (!stream || stream === "Video") continue;
+      }
       const r = v.getBoundingClientRect();
       const area = r.width * r.height;
       if (area > bestArea) { best = v; bestArea = area; }
@@ -342,7 +437,7 @@
     let bin = "";
     for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     sendRecord({ type: "shot", t, w: video.videoWidth, h: video.videoHeight,
-      vs_saved: round(vsSaved), presenting: JSON.parse(lastState.presenting), jpeg_b64: btoa(bin) });
+      vs_saved: round(vsSaved), presenting: JSON.parse(lastState.presenting || "[]"), jpeg_b64: btoa(bin) });
   }
 
   function guarded(name, fn) {
@@ -358,7 +453,7 @@
   function start(id, resumed) {
     if (session) stop();  // a restart drops the old session's last second
     session = id;
-    lastHtml = null;
+    lastDomKey = null;
     lastState = {};
     savedThumb = prevThumb = null;
     shotTimes = [];
@@ -377,11 +472,9 @@
     guarded("state", pollState)();
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
-    if (IS_MEET) {
-      guarded("roster", pollRoster)();
-      timers.push(setInterval(guarded("roster", pollRoster), ROSTER_EVERY_MS));
-    }
+    guarded("roster", pollRoster)();
     timers.push(
+      setInterval(guarded("roster", pollRoster), ROSTER_EVERY_MS),
       setInterval(guarded("dom", dumpDom), DOM_EVERY_MS),
       setInterval(guarded("state", pollState), STATE_EVERY_MS),
       setInterval(guarded("shot", maybeShot), SHOT_SAMPLE_MS),

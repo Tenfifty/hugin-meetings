@@ -511,6 +511,8 @@ class AudioTui:
         A name from the tab is enough for the transcript, not for learning a
         voice (``tabnames.py``), so each is put to David: yes enrolls, no is
         kept and never asked again, later skips it until the next run or ``?``.
+        All questions come first, one straight after the other; the yeses are
+        enrolled afterwards, one run per meeting.
         """
         from . import tabnames
 
@@ -520,21 +522,24 @@ class AudioTui:
             for q in rec.enroll_questions
             if (rec.timestamp, q["label"]) not in self.postponed
         ]
+        accepted: dict[str, tuple[object, list[dict]]] = {}
         for number, (rec, question) in enumerate(pending, start=1):
             answer = self.ask_enroll_question(stdscr, rec, question, number, len(pending))
             if answer == "quit":
                 break
             if answer == "later":
                 self.postponed.add((rec.timestamp, question["label"]))
-                continue
-            if answer == "yes":
-                if not self.enroll_from_question(stdscr, rec, question):
-                    self.postponed.add((rec.timestamp, question["label"]))
-                    continue
-                tabnames.record_answer(rec.timestamp, question["label"], "enrolled")
+            elif answer == "yes":
+                accepted.setdefault(rec.timestamp, (rec, []))[1].append(question)
             else:
                 tabnames.record_answer(rec.timestamp, question["label"], "declined")
                 self.set_message(f"Will not ask about {question['name']} in {rec.timestamp} again.")
+        for rec, questions in accepted.values():
+            if self.enroll_from_questions(stdscr, rec, questions):
+                for question in questions:
+                    tabnames.record_answer(rec.timestamp, question["label"], "enrolled")
+            else:
+                self.postponed.update((rec.timestamp, q["label"]) for q in questions)
         self.refresh()
 
     def ask_enroll_question(self, stdscr, rec, question: dict, number: int, total: int) -> str:
@@ -587,21 +592,22 @@ class AudioTui:
             if key in (ord("q"), ord("Q"), 27):
                 return "quit"
 
-    def enroll_from_question(self, stdscr, rec, question: dict) -> bool:
+    def enroll_from_questions(self, stdscr, rec, questions: list[dict]) -> bool:
         if self.enroll_module is None:
             from . import enroll as enroll_module
             self.enroll_module = enroll_module
-        self.draw_progress(stdscr, f"Enrolling {question['name']}...", ["Extracting speaker embeddings..."])
+        names = ", ".join(q["name"] for q in questions)
+        self.draw_progress(stdscr, f"Enrolling {names} from {rec.timestamp}...", ["Extracting speaker embeddings..."])
         buffer = io.StringIO()
         try:
             with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
-                self.enroll_module.do_enrollment(rec.transcript_json, [(question["label"], question["name"])])
+                self.enroll_module.do_enrollment(rec.transcript_json, [(q["label"], q["name"]) for q in questions])
         except (SystemExit, self.enroll_module.EnrollmentError) as exc:
             self.append_log(buffer.getvalue().strip())
-            self.set_message(f"Enrollment failed: {exc}")
+            self.set_message(f"Enrollment failed ({names}): {exc}")
             return False
         self.append_log(buffer.getvalue().strip())
-        self.set_message(f"Enrolled {question['name']} from {rec.timestamp}.")
+        self.set_message(f"Enrolled {names} from {rec.timestamp}.")
         return True
 
     def customer_link_flow(self, stdscr, rec: audio_pipeline.MeetingStatus) -> None:

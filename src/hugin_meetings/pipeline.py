@@ -494,6 +494,12 @@ def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
         add(path)
     for path in live_run_paths(live_run_name(rec.timestamp)):
         add(path)
+    # The shared screen's frames in ~/out (``shots.py``); the tab's debug
+    # dump they came from is left alone.
+    from .shots import session_shot_files
+
+    for path in session_shot_files(rec.timestamp):
+        add(path)
 
     return [path for path in paths if path.exists()]
 
@@ -506,6 +512,11 @@ def delete_meeting_entry(rec: MeetingStatus) -> list[Path]:
             raise RuntimeError(f"Refusing to delete directory: {path}")
         path.unlink(missing_ok=True)
         deleted.append(path)
+    from .shots import session_shots_dir
+
+    shots_dir = session_shots_dir(rec.timestamp)
+    if shots_dir.is_dir() and not any(shots_dir.iterdir()):
+        shots_dir.rmdir()
     live_dir = LIVE_STATE_DIR / live_run_name(rec.timestamp)
     if live_dir.is_dir() and not any(live_dir.iterdir()):
         live_dir.rmdir()

@@ -82,7 +82,7 @@ class MatchWindow:
     text: str = ""
     # Google Meet codes of the meeting tabs logged during the window
     # (``tabs.py``). An event whose Meet link has one of them is the meeting.
-    meet_codes: frozenset[str] = frozenset()
+    conference_codes: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -142,7 +142,7 @@ def load_transcript(path: Path) -> MatchWindow:
     duration = transcript_duration(path, text)
     return MatchWindow(
         start, start + duration, duration, text,
-        meet_codes=window_meet_codes(start, start + duration),
+        conference_codes=window_conference_codes(start, start + duration),
     )
 
 
@@ -160,10 +160,10 @@ def session_window(session: "RawAudioSession") -> MatchWindow:
     if seconds <= 0:
         raise GwsError(f"No audio duration for session {session.session_id}")
     duration = timedelta(seconds=seconds)
-    return MatchWindow(start, start + duration, duration, meet_codes=window_meet_codes(start, start + duration))
+    return MatchWindow(start, start + duration, duration, conference_codes=window_conference_codes(start, start + duration))
 
 
-def window_meet_codes(start: datetime, end: datetime) -> frozenset[str]:
+def window_conference_codes(start: datetime, end: datetime) -> frozenset[str]:
     """Meet codes of the tab timelines that overlap a window; empty on any failure."""
     from . import tabs
 
@@ -172,7 +172,7 @@ def window_meet_codes(start: datetime, end: datetime) -> frozenset[str]:
     except Exception as exc:  # a broken tab archive must not stop calendar matching
         print(f"Warning: could not read meeting-tab timelines: {exc}", file=sys.stderr)
         return frozenset()
-    return frozenset(c for c in (tabs.meet_code(p.stem) for p in paths) if c)
+    return frozenset(c for c in (tabs.conference_code(p.stem) for p in paths) if c)
 
 
 def match_window(
@@ -466,11 +466,11 @@ def score_event(
         score += 4.0
         reasons.append("conference link")
 
-    code = event_meet_code(event)
-    tab_match = bool(code and code in window.meet_codes)
+    code = event_conference_code(event)
+    tab_match = bool(code and code in window.conference_codes)
     if tab_match:
         score += TAB_MATCH_BONUS
-        reasons.append(f"Meet code {code} from the logged tab")
+        reasons.append(f"meeting code {code} from the logged tab")
 
     if event.get("location"):
         score += 2.0
@@ -498,17 +498,34 @@ def score_event(
 # Enough on its own for "high" (confidence_label): the tab names the meeting.
 TAB_MATCH_BONUS = 120.0
 MEET_LINK_CODE_RE = re.compile(r"meet\.google\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})")
+TEAMS_LINK_CODE_RE = re.compile(r"teams\.(?:microsoft|live)\.com/meet/(\d{6,20})")
+# "Meeting ID: 369 301 422 509 748" in the invitation Teams puts in the description.
+TEAMS_MEETING_ID_RE = re.compile(r"(?:Meeting ID|Mötes-ID|Mötes ID)\s*:?\s*((?:\d[ \u00a0]?){6,20})", re.IGNORECASE)
 
 
-def event_meet_code(event: dict[str, Any]) -> str | None:
-    """The Google Meet code of an event, from its hangoutLink or conference data."""
-    links = [event.get("hangoutLink") or ""]
-    for entry in (event.get("conferenceData") or {}).get("entryPoints") or []:
-        links.append(entry.get("uri") or "")
+def event_conference_code(event: dict[str, Any]) -> str | None:
+    """The meeting code of an event, the same kind the tab session is named
+    after: Google Meet's from its hangoutLink or conference data; Teams' from
+    conference data (the add-on's ``meetingCode``), a /meet/ link or the
+    meeting id in the invitation text."""
+    conference = event.get("conferenceData") or {}
+    entries = conference.get("entryPoints") or []
+    links = [event.get("hangoutLink") or ""] + [e.get("uri") or "" for e in entries]
     for link in links:
         m = MEET_LINK_CODE_RE.search(link)
         if m:
             return m.group(1)
+    for entry in entries:
+        code = str(entry.get("meetingCode") or "").replace(" ", "")
+        if code.isdigit() and 6 <= len(code) <= 20:
+            return code
+    text = " ".join(links + [event.get("location") or "", event.get("description") or ""])
+    m = TEAMS_LINK_CODE_RE.search(text)
+    if m:
+        return m.group(1)
+    m = TEAMS_MEETING_ID_RE.search(text)
+    if m:
+        return re.sub(r"\D", "", m.group(1))
     return None
 
 

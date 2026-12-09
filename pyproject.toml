@@ -53,6 +53,7 @@ hugin-meet-slack-post = "hugin_meetings.slack_post:main"
 hugin-meet-live = "hugin_meetings.live:main"
 hugin-meet-tabhost = "hugin_meetings.tabhost:main"
 hugin-meet-tabnames = "hugin_meetings.tabnames:main"
+hugin-meet-shots = "hugin_meetings.shots:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

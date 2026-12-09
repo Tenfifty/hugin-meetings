@@ -151,12 +151,15 @@ talks to the recorder through files only (`hugin_meetings.tabs`): a link file pe
 tab session with a heartbeat and `status` active/ended, which the tray follows with
 `tabs.TabWatch` (start or join a recording, no stop prompts while a tab is live,
 stop when it ends). Its timeline is archived under `archive_dir("hugin-meetings")/tab/`
-and read by the pipeline: the Meet code picks the calendar event
-(`calendar_match.event_meet_code`), the roster joins the invitation in the speaker
-allowlist, and `tabnames` names the remaining sys-channel speakers from the
+and read by the pipeline: the Meet or Teams meeting code picks the calendar event
+(`calendar_match.event_conference_code`), the roster joins the invitation in the
+speaker allowlist, and `tabnames` names the remaining sys-channel speakers from the
 meters, one to one with margins, writing `tabnames-<session>.json` whose
-enrollment questions the TUI asks on start. Debug output (DOM, mutations, shared
-screens) still goes to `~/out/hugin-tab/`. See its README.
+enrollment questions the TUI asks on start (all questions first, then the
+enrollments). Debug output (DOM, mutations, shared screens) still goes to
+`~/out/hugin-tab/`; transcription copies the shared screens, named by meeting
+time, to `~/out/hugin-meetings/shots/<session>/` (`shots.py`) and the summary
+links them. See its README.
 
 1. Record via `hugin_meetings.recording` — `RecordingSession(audio_dir=cfg.raw_audio_dir, recording_dir=cfg.recording_dir)`
    with `start()` / `stop()` / `rotate()`. It builds the `ffmpeg` command,

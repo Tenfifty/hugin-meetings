@@ -136,3 +136,15 @@ def test_answers_take_questions_off_the_list(tmp_path, monkeypatch):
     tabnames.write_report("20261209-110545", report)
     tabnames.record_answer("20261209-110545", "sys:Ada Lovelace", "declined")
     assert [q["label"] for q in tabnames.pending_questions("20261209-110545")] == ["sys:Bob Kahn"]
+
+
+def test_rewriting_names_keeps_the_calendar_block():
+    old = (
+        "# Transcript 20261209-110545\n\n<!-- calendar-metadata:start -->\n## Calendar Metadata\n"
+        "- Event: Sync\n<!-- calendar-metadata:end -->\n\n**[00:00:01] sys:SPEAKER_2**\n\nHej.\n"
+    )
+    new = "# Transcript 20261209-110545\n\n\n**[00:00:01] sys:Fredrik**\n\nHej.\n"
+    out = tabnames.keep_header_blocks(old, new)
+    assert "- Event: Sync" in out
+    assert "sys:Fredrik" in out and "SPEAKER_2" not in out
+    assert tabnames.keep_header_blocks("", new) == new

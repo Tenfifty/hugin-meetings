@@ -74,11 +74,9 @@ def test_subtitle_markup_goes_and_is_cleaned_out_of_speech():
     assert [s["start"] for s in kept] == [3.0, 4.0, 5.0, 6.0, 7.0]
 
 
-def test_voiceless_mic_segments_are_dropped(tmp_path, capsys):
+def _noise_with_voice(tmp_path):
     import numpy as np
     import soundfile as sf
-
-    from hugin_meetings import transcribe
 
     sr = 16000
     rng = np.random.default_rng(0)
@@ -86,15 +84,63 @@ def test_voiceless_mic_segments_are_dropped(tmp_path, capsys):
     audio[5 * sr : 6 * sr] += 0.1 * np.sin(np.arange(sr) * 2 * np.pi * 200 / sr)  # a voice at 5-6 s
     path = tmp_path / "mic.wav"
     sf.write(path, audio, sr)
-    seg = lambda a, b, text, ch="mic": {"start": a, "end": b, "text": text, "speaker": "x", "channel": ch}
+    return path
+
+
+def _mseg(a, b, text, speaker="unknown", ch="mic"):
+    return {"start": a, "end": b, "text": text, "speaker": speaker, "channel": ch}
+
+
+def test_on_a_call_unknown_mic_segments_under_the_far_end_are_dropped(tmp_path, capsys):
+    from hugin_meetings import transcribe
+
     entries = [
-        seg(1.0, 2.0, "Tack."),                       # stock word on noise: dropped
-        seg(5.2, 5.6, "Ja."),                         # short, but voiced: kept
-        seg(8.0, 9.0, "Det här var riktigt tal."),    # long text on noise: kept
-        seg(10.0, 14.0, ""),                          # empty: dropped
-        seg(12.0, 13.0, "Tack.", ch="sys"),           # the sys channel is never touched
+        _mseg(0.0, 10.0, "Hej, hur går det med prognosen?", "Anna", "sys"),
+        _mseg(1.0, 9.0, "Vi ses nästa vecka igen."),            # unknown under the far end: dropped
+        _mseg(5.2, 5.6, "Ja."),                                  # unknown, short: dropped
+        _mseg(12.0, 16.0, "Det här sa jag utan någon tur."),     # unknown, far end silent, long: kept
+        _mseg(10.0, 14.0, ""),                                   # empty: dropped
+        _mseg(16.0, 16.4, "Ja.", "David Fendrich"),              # named: kept, however short
+        _mseg(17.0, 17.5, "Tack.", "unknown", "sys"),            # sys is never touched
     ]
-    kept = transcribe.drop_voiceless_mic_segments(entries, path)
-    assert [e["text"] for e in kept] == ["Ja.", "Det här var riktigt tal.", "Tack."]
+    kept = transcribe.drop_mic_hallucinations(entries, _noise_with_voice(tmp_path), echo_cancelled=True)
+    assert [e["text"] for e in kept] == [
+        "Hej, hur går det med prognosen?", "Det här sa jag utan någon tur.", "Ja.", "Tack.",
+    ]
     out = capsys.readouterr().out
-    assert "Dropped 2 mic segment(s)" in out and "'Tack.'" in out
+    assert "Dropped 3 mic segment(s)" in out and "'Vi ses nästa vecka igen.'" in out
+
+
+def test_in_a_room_only_unknown_short_texts_without_voice_are_dropped(tmp_path):
+    """A distant "Ja." in a room never reaches +12 dB; once named it stays."""
+    from hugin_meetings import transcribe
+
+    entries = [
+        _mseg(1.0, 2.0, "Tack."),                          # unknown, short, no voice: dropped
+        _mseg(5.2, 5.6, "Ja."),                            # unknown, short, voiced: kept
+        _mseg(8.0, 9.0, "Det här var riktigt tal."),       # unknown, long: kept
+        _mseg(10.0, 10.4, "Nej.", "SPEAKER_2"),            # named, quiet: kept
+        _mseg(11.0, 13.0, " "),                            # empty: dropped
+    ]
+    kept = transcribe.drop_mic_hallucinations(entries, _noise_with_voice(tmp_path), echo_cancelled=False)
+    assert [e["text"] for e in kept] == ["Ja.", "Det här var riktigt tal.", "Nej."]
+
+
+def test_segments_outside_every_turn_attach_to_one_within_two_seconds(capsys):
+    from hugin_meetings import transcribe
+    from hugin_meetings.speakers import enrollable
+
+    result = {"segments": [
+        {"start": 10.0, "end": 14.0, "text": "Inne i turen.", "speaker": "SPEAKER_0"},
+        {"start": 15.0, "end": 19.0, "text": "Jag tror ju fortfarande att någon annan trycker.", },
+        {"start": 400.0, "end": 401.0, "text": "Tack."},
+        {"start": 30.0, "end": 31.0, "text": "Mellan två."},
+    ]}
+    turns = [(10.0, 14.1, "SPEAKER_0"), (31.5, 40.0, "SPEAKER_1")]
+    out = transcribe.attach_to_nearest_turn(result, turns)["segments"]
+    assert [s.get("speaker") for s in out] == ["SPEAKER_0", "SPEAKER_0", None, "SPEAKER_1"]
+    assert [bool(s.get("speaker_attached")) for s in out] == [False, True, False, True]
+    assert not enrollable(out[1])  # its audio may not be the speaker's
+    entries = transcribe.merge_channels({"segments": out[:2]}, None)
+    assert entries[1]["speaker_attached"] and "speaker_attached" not in entries[0]
+    assert "Attached 2 segment(s)" in capsys.readouterr().out

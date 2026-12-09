@@ -19,7 +19,7 @@ It leaves three kinds of file:
   and the like. It cannot be fetched again, so it is archive
   (CONVENTIONS.md, "The archive root"): moved in by rename when the session
   stops. The pipeline reads it to name speakers and to find the calendar
-  event (``meet_code``).
+  event (``conference_code``).
 - **Debug** (``~/out/hugin-tab/<tab>/``): DOM snapshots, raw mutations and
   shared-screen frames, for writing extractors against. Disposable.
 """
@@ -36,6 +36,9 @@ from pathlib import Path
 
 TAB_SESSION_RE = re.compile(r"^(\d{8})-(\d{6})-([a-z0-9-]{1,40})$")
 MEET_CODE_RE = re.compile(r"^[a-z]{3}-[a-z]{4}-[a-z]{3}$")
+TEAMS_CODE_RE = re.compile(r"^teams-(\d{6,20})$")
+# Suffixes Teams adds to a display name; not part of the person's name.
+NAME_SUFFIX_RE = re.compile(r"\s*\((Guest|External|Unverified|Gäst|Extern|Overifierad)\)$", re.IGNORECASE)
 # The host writes the heartbeat every HEARTBEAT_SECONDS; a link not refreshed
 # for HEARTBEAT_STALE_SECONDS has lost its host (Chrome closed or crashed).
 HEARTBEAT_SECONDS = 5
@@ -88,12 +91,20 @@ def tab_started_epoch(tab: str) -> float | None:
     return datetime.strptime(f"{m.group(1)}-{m.group(2)}", "%Y%m%d-%H%M%S").timestamp()
 
 
-def meet_code(tab: str) -> str | None:
-    """The Google Meet code a tab session was named after, or None (Teams)."""
+def conference_code(tab: str) -> str | None:
+    """The meeting code a tab session was named after: Meet's ``abc-defg-hij``
+    or Teams' digits; None when the tab did not show one."""
     m = TAB_SESSION_RE.match(tab or "")
-    if m and MEET_CODE_RE.match(m.group(3)):
+    if not m:
+        return None
+    if MEET_CODE_RE.match(m.group(3)):
         return m.group(3)
-    return None
+    teams = TEAMS_CODE_RE.match(m.group(3))
+    return teams.group(1) if teams else None
+
+
+def clean_name(name: str) -> str:
+    return NAME_SUFFIX_RE.sub("", name.strip())
 
 
 # --- links ----------------------------------------------------------------
@@ -319,8 +330,8 @@ class TabTimeline:
     visible: list[tuple[float, bool]] = field(default_factory=list)
 
     @property
-    def meet_code(self) -> str | None:
-        return meet_code(self.tab)
+    def conference_code(self) -> str | None:
+        return conference_code(self.tab)
 
     def roster_names(self) -> list[str]:
         """Everyone the meeting showed, by name, in order of first appearance."""
@@ -349,7 +360,7 @@ def parse_timeline(path: Path) -> TabTimeline:
             if "panel" in e and (not panel or panel[-1][1] != bool(e["panel"])):
                 panel.append((e["t"] / 1000, bool(e["panel"])))
             for pid, info in (e.get("people") or {}).items():
-                name = (info or {}).get("name")
+                name = clean_name((info or {}).get("name") or "")
                 p = person(pid)
                 if name and name not in p.names:
                     p.names.append(name)

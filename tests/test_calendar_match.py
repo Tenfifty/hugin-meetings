@@ -263,11 +263,11 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class MeetCodeFromTabTests(unittest.TestCase):
+class ConferenceCodeFromTabTests(unittest.TestCase):
     def window(self, codes=frozenset()):
         start = datetime(2026, 12, 9, 13, tzinfo=timezone.utc)
         end = datetime(2026, 12, 9, 14, tzinfo=timezone.utc)
-        return calendar_match.MatchWindow(start, end, end - start, meet_codes=codes)
+        return calendar_match.MatchWindow(start, end, end - start, conference_codes=codes)
 
     def event(self, summary, link=None):
         event = {
@@ -279,17 +279,43 @@ class MeetCodeFromTabTests(unittest.TestCase):
             event["hangoutLink"] = link
         return event
 
-    def test_event_meet_code_from_link_or_conference_data(self) -> None:
+    def test_event_conference_code_from_link_or_conference_data(self) -> None:
         self.assertEqual(
-            calendar_match.event_meet_code({"hangoutLink": "https://meet.google.com/abc-defg-hij"}),
+            calendar_match.event_conference_code({"hangoutLink": "https://meet.google.com/abc-defg-hij"}),
             "abc-defg-hij",
         )
         self.assertEqual(
-            calendar_match.event_meet_code({"conferenceData": {"entryPoints": [
+            calendar_match.event_conference_code({"conferenceData": {"entryPoints": [
                 {"uri": "tel:+46-8-123"}, {"uri": "https://meet.google.com/xyz-wvut-srq?hs=1"}]}}),
             "xyz-wvut-srq",
         )
-        self.assertIsNone(calendar_match.event_meet_code({"location": "Room 4"}))
+        self.assertIsNone(calendar_match.event_conference_code({"location": "Room 4"}))
+
+    def test_teams_code_from_conference_data_link_or_invitation(self) -> None:
+        # The shape of the Envirotainer event (2026-12-09), code changed.
+        self.assertEqual(
+            calendar_match.event_conference_code({"conferenceData": {"entryPoints": [
+                {"entryPointType": "video", "meetingCode": "1234567890123456",
+                 "uri": "https://teams.microsoft.com/meet/1234567890123456?p=abc"}]}}),
+            "1234567890123456",
+        )
+        self.assertEqual(
+            calendar_match.event_conference_code({"description": "Join: https://teams.microsoft.com/meet/987654321012?p=x"}),
+            "987654321012",
+        )
+        self.assertEqual(
+            calendar_match.event_conference_code({"description": "Meeting ID: 369 301 422 509 748\nPasscode: aB3"}),
+            "369301422509748",
+        )
+
+    def test_a_teams_tab_names_the_teams_meeting(self) -> None:
+        calendar = {"id": "primary", "primary": True}
+        window = self.window(frozenset({"1234567890123456"}))
+        teams = self.event("Envirotainer x Tenfifty")
+        teams["conferenceData"] = {"entryPoints": [{"meetingCode": "1234567890123456"}]}
+        right = calendar_match.score_event(teams, calendar, window)
+        self.assertTrue(right.tab_match)
+        self.assertEqual(calendar_match.confidence_label(right.score), "high")
 
     def test_the_tabs_meet_code_names_the_meeting(self) -> None:
         calendar = {"id": "primary", "primary": True}
@@ -298,7 +324,7 @@ class MeetCodeFromTabTests(unittest.TestCase):
         other = calendar_match.score_event(self.event("Other sync", "https://meet.google.com/zzz-zzzz-zzz"), calendar, window)
         self.assertTrue(right.tab_match)
         self.assertFalse(other.tab_match)
-        self.assertIn("Meet code abc-defg-hij from the logged tab", right.reasons)
+        self.assertIn("meeting code abc-defg-hij from the logged tab", right.reasons)
         self.assertEqual(calendar_match.confidence_label(right.score), "high")
         # It outranks even a declined-or-not answer and external attendees.
         other.response_status = "accepted"

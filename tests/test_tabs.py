@@ -107,10 +107,18 @@ def test_links_round_trip(tmp_path):
     assert tabs.read_links(tmp_path) == []
 
 
-def test_meet_code_only_for_meet_sessions():
-    assert tabs.meet_code(TAB) == "abc-defg-hij"
-    assert tabs.meet_code("20261209-130000-teams") is None
-    assert tabs.meet_code("nonsense") is None
+def test_conference_code_from_meet_and_teams_sessions():
+    assert tabs.conference_code(TAB) == "abc-defg-hij"
+    assert tabs.conference_code("20261209-130046-teams-3693014225097486") == "3693014225097486"
+    assert tabs.conference_code("20261209-130000-teams") is None
+    assert tabs.conference_code("20261209-130000-meet") is None
+    assert tabs.conference_code("nonsense") is None
+
+
+def test_teams_name_suffixes_are_not_part_of_the_name():
+    assert tabs.clean_name("Dora Halaszi (Guest)") == "Dora Halaszi"
+    assert tabs.clean_name("Ada Lovelace (Extern)") == "Ada Lovelace"
+    assert tabs.clean_name("Bob (Robert) Smith") == "Bob (Robert) Smith"
 
 
 def write_timeline(path, records):
@@ -161,4 +169,4 @@ def test_parse_timeline_collects_names_meters_and_end(tmp_path):
     assert tl.participants["p/1"].meters["list"] == [(2.0, True), (2.6, False)]
     assert tl.ended_at == 5.0
     assert (tl.start, tl.end) == (1.0, 5.0)
-    assert tl.meet_code == "abc-defg-hij"
+    assert tl.conference_code == "abc-defg-hij"
