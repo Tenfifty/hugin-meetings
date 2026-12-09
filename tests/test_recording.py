@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hugin_meetings import recording
@@ -75,3 +77,58 @@ def test_leftover_parts_are_what_the_recording_dir_holds(tmp_path) -> None:
     track = make_track(tmp_path)
     (tmp_path / "recording" / "20260424-101112.lock").touch()
     assert recording.leftover_parts(tmp_path / "recording") == [track.current_file]
+
+
+# Two tracks log into one file; this is the start of a real one (2026-12-09).
+RECORDER_LOG = """\
+2026-12-09 11:05:45,211 INFO Starting mic recording from mic-src: /rec/mic-20261209-110545-p01.opus
+
+--- ffmpeg mic 20261209-110545 p01 2026-12-09T11:05:45 ---
+[aist#0:0/pcm_s16le @ 0x55a5673cac00] Guessed Channel Layout: stereo
+Input #0, pulse, from 'mic-src':
+  Duration: N/A, start: 1796810745.259290, bitrate: 1536 kb/s
+  Stream #0:0: Audio: pcm_s16le, 48000 Hz, stereo, s16, 1536 kb/s, start 1796810745.259290
+2026-12-09 11:05:45,412 INFO Starting sys recording from sys-src: /rec/sys-20261209-110545-p01.opus
+
+--- ffmpeg sys 20261209-110545 p01 2026-12-09T11:05:45 ---
+Input #0, pulse, from 'sys-src':
+  Duration: N/A, start: 1796810745.456986, bitrate: 1536 kb/s
+"""
+MIC_HEADER = "--- ffmpeg mic 20261209-110545 p01 2026-12-09T11:05:45 ---"
+SYS_HEADER = "--- ffmpeg sys 20261209-110545 p01 2026-12-09T11:05:45 ---"
+
+
+def test_each_part_start_is_read_from_its_own_ffmpeg_input() -> None:
+    assert recording.ffmpeg_input_start(RECORDER_LOG, MIC_HEADER, "mic-src") == 1796810745.259290
+    assert recording.ffmpeg_input_start(RECORDER_LOG, SYS_HEADER, "sys-src") == 1796810745.456986
+    # The sys header comes after the mic input; the mic source is not under it.
+    assert recording.ffmpeg_input_start(RECORDER_LOG, SYS_HEADER, "mic-src") is None
+    assert recording.ffmpeg_input_start(RECORDER_LOG, "--- ffmpeg mic 2099", "mic-src") is None
+
+
+def test_a_stopped_part_keeps_its_exact_start_beside_it(tmp_path) -> None:
+    track = make_track(tmp_path, "mic-20261209-110545-p01.opus")
+    track.source = "mic-src"
+    track.log_path = tmp_path / "recorder.log"
+    track.log_path.write_text(RECORDER_LOG)
+    track._log_header = MIC_HEADER
+
+    track.stop_segment()
+
+    sidecar = tmp_path / "archive" / "raw" / "2026" / "mic-20261209-110545-p01.start.json"
+    assert json.loads(sidecar.read_text())["start_epoch"] == 1796810745.259290
+    assert track._log_header is None
+
+
+def test_a_missing_start_is_logged_and_the_part_still_archived(tmp_path, caplog) -> None:
+    track = make_track(tmp_path, "mic-20261209-110545-p01.opus")
+    track.source = "other-src"
+    track.log_path = tmp_path / "recorder.log"
+    track.log_path.write_text(RECORDER_LOG)
+    track._log_header = MIC_HEADER
+
+    track.stop_segment()
+
+    archived = tmp_path / "archive" / "raw" / "2026"
+    assert sorted(p.name for p in archived.iterdir()) == ["mic-20261209-110545-p01.opus"]
+    assert any(r.levelname == "WARNING" and "No input start" in r.getMessage() for r in caplog.records)

@@ -4,8 +4,15 @@
 // `frame` with that frame's URL. Structure and screenshots are Meet's; on
 // Teams only the raw DOM and mutations mean anything yet.
 //
-// Debug phase: it records broadly so the real extractors can be written
-// against data from an actual meeting rather than guessed from one snapshot.
+// Compact timelines on Meet, read off the People panel (2026-12-09: the
+// panel keeps its meters and names while Meet moves the tiles into its
+// floating window, and each tile has two meter elements that get mixed up):
+//   - meter: a participant's audio-level class, logged when it changes
+//   - roster: participants with name and microphone state, when it changes;
+//     panel=false says the list was closed, so a missing name is not a leave
+//   - visibility: the tab shown or hidden
+// These are what the extractors use. Under them the debug logging stays,
+// for Teams and for whatever Meet changes next:
 //   - the whole DOM every DOM_EVERY_MS (skipped when unchanged)
 //   - attribute/text/child mutations, in full inside participant tiles and
 //     list items (where the speaking indicator should live), as counts
@@ -46,6 +53,21 @@
   ];
   const PRESENTING_RE = /^(.+?) \((Presenting|Presenterar)[^)]*\)$/;
 
+  // Meet's audio-level meter (seen 2026-12-09): an element with this jsname
+  // whose class holds one of these tokens. Only SILENT is known for certain;
+  // the order of the other four is not.
+  const METER_JSNAME = "QgSmzd";
+  const SILENT = "gjg47c";
+  const METER_LEVELS = new Set([SILENT, "OgVli", "HX2H7", "Oaajhc", "wEsLMd"]);
+  // Of a tile's two meter elements, the one built like the panel's.
+  const TILE_METER_CLASS = "IisKdb";
+  const ROSTER_EVERY_MS = 1_000;
+  // Microphone state from the buttons on a People-panel row (English UI).
+  const MUTED_RE = /can't unmute|microphone is off/i;
+  const UNMUTED_RE = /^Mute .+'s microphone$/;
+  // Written into the page by the Claude in Chrome extension; not Meet's.
+  const IGNORED_ATTRS = new Set(["data-claude-in-chrome"]);
+
   let session = null;
   let timers = [];
   let observer = null;
@@ -57,6 +79,8 @@
   let savedThumb = null;
   let prevThumb = null;
   let shotTimes = [];
+  let meterLevels = {};
+  let lastRoster = null;
 
   const now = () => Date.now();
   const frame = window === window.top ? {} : { frame: location.href.slice(0, 300) };
@@ -114,8 +138,33 @@
     return !IS_MEET || d.pid !== null || d.in_list || (attr || "").startsWith("aria-");
   }
 
+  function meterLevel(cls) {
+    for (const tok of (cls || "").split(/\s+/)) if (METER_LEVELS.has(tok)) return tok;
+    return null;
+  }
+
+  // The compact meter timeline; called for every class change.
+  function onMeterChange(el) {
+    if (el.getAttribute("jsname") !== METER_JSNAME) return;
+    const cls = el.getAttribute("class");
+    const level = meterLevel(cls);
+    const row = el.closest("[data-participant-id]");
+    if (!level || !row) return;
+    let src;
+    if (el.closest('[role="listitem"]')) src = "list";
+    else if ((cls || "").split(/\s+/).includes(TILE_METER_CLASS)) src = "tile";
+    else return;
+    const pid = row.getAttribute("data-participant-id");
+    const key = `${src} ${pid}`;
+    if (meterLevels[key] === level) return;
+    meterLevels[key] = level;
+    push("meter", { pid, src, level, on: level !== SILENT });
+  }
+
   function onMutations(records) {
     for (const r of records) {
+      if (r.type === "attributes" && IGNORED_ATTRS.has(r.attributeName)) continue;
+      if (IS_MEET && r.type === "attributes" && r.attributeName === "class") onMeterChange(r.target);
       const d = describe(r.target);
       if (!interesting(d, r.attributeName) && r.type !== "childList") {
         const key = r.type === "attributes" ? `attr:${r.attributeName}` : r.type;
@@ -172,6 +221,37 @@
       return { w: Math.round(r.width), h: Math.round(r.height), vw: v.videoWidth, vh: v.videoHeight };
     });
     return { participants, presenting, ended: endHits, videos };
+  }
+
+  function readRoster() {
+    const people = {};
+    const rows = document.querySelectorAll('[role="listitem"][data-participant-id]');
+    for (const row of rows) {
+      const pid = row.getAttribute("data-participant-id");
+      const labels = [...row.querySelectorAll("[aria-label]")].map((e) => e.getAttribute("aria-label"));
+      const mic = labels.find((l) => MUTED_RE.test(l) || UNMUTED_RE.test(l)) || null;
+      people[pid] = { name: row.getAttribute("aria-label"), muted: mic ? MUTED_RE.test(mic) : null, mic };
+    }
+    for (const tile of document.querySelectorAll("[data-requested-participant-id]")) {
+      const pid = tile.getAttribute("data-participant-id");
+      const span = [...tile.querySelectorAll("span.notranslate")].find((x) => x.textContent.trim());
+      const p = people[pid] || (people[pid] = { name: null, muted: null, mic: null });
+      p.tile = true;
+      if (!p.name && span) p.name = span.textContent.trim();
+    }
+    return { panel: rows.length > 0, people };
+  }
+
+  function pollRoster() {
+    const roster = readRoster();
+    const json = JSON.stringify(roster);
+    if (json === lastRoster) return;
+    lastRoster = json;
+    push("roster", roster);
+  }
+
+  function onVisibility() {
+    push("visibility", { state: document.visibilityState });
   }
 
   function pollState() {
@@ -282,6 +362,8 @@
     lastState = {};
     savedThumb = prevThumb = null;
     shotTimes = [];
+    meterLevels = {};
+    lastRoster = null;
     push(resumed ? "content_resumed" : "content_started", {
       url: location.href, ua: navigator.userAgent, lang: document.documentElement.lang,
       viewport: { w: window.innerWidth, h: window.innerHeight },
@@ -293,12 +375,18 @@
     });
     guarded("dom", dumpDom)();
     guarded("state", pollState)();
-    timers = [
+    document.addEventListener("visibilitychange", onVisibility);
+    onVisibility();
+    if (IS_MEET) {
+      guarded("roster", pollRoster)();
+      timers.push(setInterval(guarded("roster", pollRoster), ROSTER_EVERY_MS));
+    }
+    timers.push(
       setInterval(guarded("dom", dumpDom), DOM_EVERY_MS),
       setInterval(guarded("state", pollState), STATE_EVERY_MS),
       setInterval(guarded("shot", maybeShot), SHOT_SAMPLE_MS),
       setInterval(flush, FLUSH_EVERY_MS),
-    ];
+    );
   }
 
   // Returns what was still queued, so the worker can write it before it
@@ -308,6 +396,7 @@
     if (!session) return [];
     observer?.disconnect();
     observer = null;
+    document.removeEventListener("visibilitychange", onVisibility);
     timers.forEach(clearInterval);
     timers = [];
     if (dropped || Object.keys(quietCounts).length) {

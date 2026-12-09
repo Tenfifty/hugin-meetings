@@ -65,6 +65,8 @@ class DeleteMeetingEntryTests(unittest.TestCase):
         artifacts = [
             self.raw_dir / yyyy / f"mic-{ts}-p01.opus",
             self.raw_dir / yyyy / f"sys-{ts}-p01.opus",
+            self.raw_dir / yyyy / f"mic-{ts}-p01.start.json",
+            self.raw_dir / yyyy / f"sys-{ts}-p01.start.json",
             self.wav_cache_dir / f"mic-{ts}-p01.wav",
             self.wav_cache_dir / f"mic-{ts}-p01.aec.wav",
             self.wav_cache_dir / f"sys-{ts}-p01.wav",

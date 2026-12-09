@@ -18,14 +18,28 @@ pick `extension/`. The `key` in `manifest.json` pins the extension id to
 `hmohegcflliaolhabbeaejjbjjkfiidi`, which the host registration allows.
 A Meet tab that was open before the extension was loaded needs a reload.
 
+Every change that needs a reload in `chrome://extensions` bumps the last
+digit of `version` in `manifest.json`, so the version shown there tells
+whether the new code is running. Each session's `start` record carries it.
+
 ## What it writes
 
 `~/out/hugin-tab/<YYYYMMDD-HHMMSS>-<meet-code>/` (override with
 `HUGIN_TAB_OUT`), one directory per click:
 
-- `events.jsonl`: every record in arrival order, `t` in epoch ms
+- `events.jsonl`: every record in arrival order, `t` in epoch ms. Exact
+  audio start for lining these up with a recording: the recorder's
+  `*.start.json` beside each part
   - `start` / `stop` / `resume` / `host_eof` / `host_error`: session life;
     `host_eof` without a `stop` before it means the port closed unexpectedly
+  - `meter` (Meet): a participant's audio-level class when it changes, from
+    the People panel (`src: list`) or a tile (`src: tile`); `on` is false
+    only for the silent class. The panel is the one to use; open it
+  - `roster` (Meet): participants by id with name and microphone state
+    (`muted` true/false/null, `mic` the button label it came from), when any
+    of it changes; `panel: false` means the list was closed, so someone
+    missing is not someone who left
+  - `visibility`: the tab shown or hidden
   - `attr` / `text` / `children`: DOM mutations, in full inside participant
     tiles and list items, as counts per second elsewhere (`mutation_summary`)
   - `state_participants` / `state_presenting` / `state_ended` /

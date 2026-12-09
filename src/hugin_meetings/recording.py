@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -185,6 +187,40 @@ def build_ffmpeg_recording_command(
     ]
 
 
+# ffmpeg's pulse input stamps its first packet with the wall clock, in
+# microseconds: "Duration: N/A, start: 1796810745.259290, bitrate: ...". That
+# is when the part's audio begins, which the session id (whole seconds, taken
+# before ffmpeg starts) only approximates: on 2026-12-09 mic began 0.26 s and
+# sys 0.46 s after the id's second.
+FFMPEG_INPUT_START_RE = re.compile(r"^\s*Duration: .*?, start: (\d+\.\d+)")
+
+
+def ffmpeg_input_start(log_text: str, header: str, source: str) -> float | None:
+    """Epoch of a part's first sample, from the recorder log.
+
+    ``header`` is the line written just before that ffmpeg started; both
+    tracks log into the same file, so the input is also matched on its source.
+    """
+    at = log_text.rfind(header)
+    if at < 0:
+        return None
+    lines = log_text[at + len(header):].splitlines()
+    wanted = f"from '{source}':"
+    for i, line in enumerate(lines):
+        if line.startswith("Input #") and wanted in line:
+            for following in lines[i + 1 : i + 4]:
+                match = FFMPEG_INPUT_START_RE.match(following)
+                if match:
+                    return float(match.group(1))
+            return None
+    return None
+
+
+def start_sidecar_path(part_path: Path) -> Path:
+    """``mic-<session>-p01.opus`` -> ``mic-<session>-p01.start.json``."""
+    return part_path.with_suffix(".start.json")
+
+
 class RecordingTrack:
     """A single ffmpeg-backed recording track."""
 
@@ -209,6 +245,7 @@ class RecordingTrack:
         self.session_id = None
         self.next_part = 1
         self.start_time = None
+        self._log_header = None
 
     def start_segment(self) -> None:
         if not self.session_id:
@@ -231,10 +268,11 @@ class RecordingTrack:
             self.current_file,
         )
         self.log_file = self.log_path.open("a", encoding="utf-8")
-        self.log_file.write(
-            f"\n--- ffmpeg {self.prefix} {self.session_id} p{self.next_part:02d} "
-            f"{datetime.now().isoformat(timespec='seconds')} ---\n"
+        self._log_header = (
+            f"--- ffmpeg {self.prefix} {self.session_id} p{self.next_part:02d} "
+            f"{datetime.now().isoformat(timespec='seconds')} ---"
         )
+        self.log_file.write(f"\n{self._log_header}\n")
         self.log_file.flush()
         try:
             self.process = subprocess.Popen(
@@ -269,6 +307,34 @@ class RecordingTrack:
         self.process = None
         self._close_log_file()
         self._archive_current_file()
+        self._write_start_sidecar()
+
+    def _write_start_sidecar(self) -> None:
+        """Keep the part's exact start beside it; the log is in /tmp.
+
+        Never raises: like archiving, a failure here must not stop a rotation.
+        """
+        header, self._log_header = self._log_header, None
+        path = self.current_file
+        if header is None or path is None or not path.exists():
+            return
+        try:
+            log_text = self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            logging.exception("Could not read %s for the start of %s", self.log_path, path.name)
+            return
+        start = ffmpeg_input_start(log_text, header, self.source)
+        if start is None:
+            logging.warning("No input start for %s in %s", path.name, self.log_path)
+            return
+        sidecar = start_sidecar_path(path)
+        record = {"start_epoch": start, "source": self.source, "from": "ffmpeg pulse input start"}
+        try:
+            with sidecar.open("x", encoding="utf-8") as f:
+                json.dump(record, f)
+                f.write("\n")
+        except OSError:
+            logging.exception("Could not write %s", sidecar)
 
     def _archive_current_file(self) -> None:
         """The part just stopped is final: nothing writes to it again."""

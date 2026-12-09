@@ -472,6 +472,9 @@ def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
     for prefix in ("mic", "sys"):
         for path in sorted(RAW_AUDIO_DIR.rglob(f"{prefix}-{rec.timestamp}*.opus")):
             add(path)
+        # Each part's exact start (recording.start_sidecar_path).
+        for path in sorted(RAW_AUDIO_DIR.rglob(f"{prefix}-{rec.timestamp}*.start.json")):
+            add(path)
         for path in sorted(WAV_CACHE_DIR.rglob(f"{prefix}-{rec.timestamp}*.wav")):
             add(path)
 

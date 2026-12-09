@@ -46,9 +46,10 @@ function newSessionId(url) {
 }
 
 function badge(tabId, text, color, title) {
-  chrome.action.setBadgeText({ tabId, text });
-  if (color) chrome.action.setBadgeBackgroundColor({ tabId, color });
-  chrome.action.setTitle({ tabId, title });
+  const warn = (e) => console.warn("[hugin] badge:", e.message);
+  chrome.action.setBadgeText({ tabId, text }).catch(warn);
+  if (color) chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(warn);
+  chrome.action.setTitle({ tabId, title }).catch(warn);
 }
 
 function openPort(tabId, session, record) {
@@ -85,7 +86,8 @@ async function start(tab) {
   }
   const session = newSessionId(tab.url);
   await setSession(tab.id, session);
-  openPort(tab.id, session, { type: "start", url: tab.url, title: tab.title, tabId: tab.id });
+  openPort(tab.id, session, { type: "start", url: tab.url, title: tab.title, tabId: tab.id,
+    version: chrome.runtime.getManifest().version });
   badge(tab.id, "…", "#b3261e", "Hugin: starting");
   try {
     await chrome.tabs.sendMessage(tab.id, { cmd: "start", session });
@@ -98,7 +100,9 @@ async function start(tab) {
   }
 }
 
-async function stop(tabId, reason) {
+// tabGone: the tab was closed, so it has no frames to ask and no badge to
+// reset (Chrome rejects both with "No tab with id").
+async function stop(tabId, reason, { tabGone = false } = {}) {
   const sessions = await activeSessions();
   const session = sessions[tabId];
   await setSession(tabId, null);
@@ -115,7 +119,7 @@ async function stop(tabId, reason) {
     port.postMessage({ session, t: Date.now(), type: "stop", reason });
   }
   ports.delete(tabId);
-  badge(tabId, "", null, "Hugin: click to log this meeting");
+  if (!tabGone) badge(tabId, "", null, "Hugin: click to log this meeting");
 }
 
 chrome.action.onClicked.addListener(async (tab) => {
@@ -153,7 +157,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const sessions = await activeSessions();
-  if (sessions[tabId]) await stop(tabId, "tab closed");
+  if (sessions[tabId]) await stop(tabId, "tab closed", { tabGone: true });
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, change) => {
