@@ -156,7 +156,11 @@ and read by the pipeline: the Meet or Teams meeting code picks the calendar even
 speaker allowlist, and `tabnames` names the remaining sys-channel speakers from the
 meters, one to one with margins, writing `tabnames-<session>.json` whose
 enrollment questions the TUI asks on start (all questions first, then the
-enrollments). Debug output (DOM, mutations, shared screens) still goes to
+enrollments). `voicedata` adds questions of its own: a meeting where an enrolled
+person was named by voice on a channel their profile lacks, or long after its
+newest data, with a clear cosine to the profile, until the profile holds three
+meetings (`voicedata-<session>.json`; never added without David's yes, since a
+profile learning from its own names would reinforce its mistakes). Debug output (DOM, mutations, shared screens) still goes to
 `~/out/hugin-tab/`; transcription copies the shared screens, named by meeting
 time, to `~/out/hugin-meetings/shots/<session>/` (`shots.py`) and the summary
 links them. See its README.

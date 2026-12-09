@@ -514,7 +514,11 @@ class AudioTui:
         All questions come first, one straight after the other; the yeses are
         enrolled afterwards, one run per meeting.
         """
-        from . import tabnames
+        from . import tabnames, voicedata
+
+        def record(rec, question, answer):
+            module = voicedata if question.get("kind") == "voicedata" else tabnames
+            module.record_answer(rec.timestamp, question["label"], answer)
 
         pending = [
             (rec, q)
@@ -532,12 +536,12 @@ class AudioTui:
             elif answer == "yes":
                 accepted.setdefault(rec.timestamp, (rec, []))[1].append(question)
             else:
-                tabnames.record_answer(rec.timestamp, question["label"], "declined")
+                record(rec, question, "declined")
                 self.set_message(f"Will not ask about {question['name']} in {rec.timestamp} again.")
         for rec, questions in accepted.values():
             if self.enroll_from_questions(stdscr, rec, questions):
                 for question in questions:
-                    tabnames.record_answer(rec.timestamp, question["label"], "enrolled")
+                    record(rec, question, "enrolled")
             else:
                 self.postponed.update((rec.timestamp, q["label"]) for q in questions)
         self.refresh()
@@ -557,21 +561,20 @@ class AudioTui:
                 ("", 0),
                 (f"Meeting {rec.timestamp}  {rec.title}", curses.color_pair(5)),
                 ("", 0),
-                (
-                    f"In the meeting tab, {question['name']}'s meter was on when "
-                    f"{question['from_label']} spoke: F1 {question['f1']:.2f}, next best "
-                    f"{question['second_f1']:.2f}, {question['speech_seconds'] / 60:.1f} min of speech.",
-                    0,
-                ),
-                ("The transcript already uses the name; this is about learning the voice.", curses.A_DIM),
+                *self.enroll_question_evidence(question),
                 ("", 0),
             ]
             for text in examples:
                 for wrapped in textwrap.wrap(f'"{text}"', width=max(20, w - 4))[:3]:
                     lines.append(("  " + wrapped, 0))
+            ask = (
+                f"Add this meeting to {question['name']}'s voice?"
+                if question.get("kind") == "voicedata"
+                else f"Learn this voice as {question['name']}?"
+            )
             lines += [
                 ("", 0),
-                (f"Learn this voice as {question['name']}?", curses.A_BOLD),
+                (ask, curses.A_BOLD),
                 ("y: yes, enroll   n: no, never ask   l: later   q: stop asking", curses.A_DIM),
             ]
             rows = [
@@ -591,6 +594,37 @@ class AudioTui:
                 return "later"
             if key in (ord("q"), ord("Q"), 27):
                 return "quit"
+
+    @staticmethod
+    def enroll_question_evidence(question: dict) -> list[tuple[str, int]]:
+        if question.get("kind") == "voicedata":
+            profile = question["profile"]
+            tab = (
+                f" The meeting tab's meters named the same person (F1 {question['tab_f1']:.2f})."
+                if question.get("tab_f1") else ""
+            )
+            return [
+                (
+                    f"{question['name']} was named by voice on {question['label'].split(':', 1)[0]}: "
+                    f"{question['segments']} clear segments, cosine {question['cosine']:.2f} to the "
+                    f"profile, next best {question['second_name']} {question['second_cosine']:.2f}.{tab}",
+                    0,
+                ),
+                (
+                    f"The profile has {profile['segments']} segments from "
+                    f"{', '.join(profile['sources'])}. This meeting adds {'; '.join(question['reasons'])}.",
+                    0,
+                ),
+            ]
+        return [
+            (
+                f"In the meeting tab, {question['name']}'s meter was on when "
+                f"{question['from_label']} spoke: F1 {question['f1']:.2f}, next best "
+                f"{question['second_f1']:.2f}, {question['speech_seconds'] / 60:.1f} min of speech.",
+                0,
+            ),
+            ("The transcript already uses the name; this is about learning the voice.", curses.A_DIM),
+        ]
 
     def enroll_from_questions(self, stdscr, rec, questions: list[dict]) -> bool:
         if self.enroll_module is None:

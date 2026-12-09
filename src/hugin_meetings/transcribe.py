@@ -1318,6 +1318,12 @@ def process_session(session_id: str, do_diarize: bool = True):
 
     meeting_shots.export_safely(session_id)
 
+    # More voice data for people already enrolled, as questions for the TUI.
+    if do_diarize:
+        from . import voicedata
+
+        voicedata.ask_safely(session_id, session_entries)
+
     out_json.write_text(json.dumps(session_entries, indent=2, ensure_ascii=False))
     print(f"  Wrote {out_json}")
 

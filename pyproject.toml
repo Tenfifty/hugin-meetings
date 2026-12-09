@@ -54,6 +54,7 @@ hugin-meet-live = "hugin_meetings.live:main"
 hugin-meet-tabhost = "hugin_meetings.tabhost:main"
 hugin-meet-tabnames = "hugin_meetings.tabnames:main"
 hugin-meet-shots = "hugin_meetings.shots:main"
+hugin-meet-voicedata = "hugin_meetings.voicedata:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

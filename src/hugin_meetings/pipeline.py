@@ -318,6 +318,11 @@ def summary_md_path(ts: str) -> Path:
     return SUMMARY_DIR / year_subdir(ts) / f"summary-{ts}.md"
 
 
+def voicedata_path(ts: str) -> Path:
+    """Questions about adding this meeting to enrolled voice profiles (``voicedata.py``)."""
+    return TRANSCRIPT_JSON_DIR / year_subdir(ts) / f"voicedata-{ts}.json"
+
+
 def tabnames_path(ts: str) -> Path:
     """What the meeting tab named, and the enrollment questions (``tabnames.py``)."""
     return TRANSCRIPT_JSON_DIR / year_subdir(ts) / f"tabnames-{ts}.json"
@@ -488,6 +493,7 @@ def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
     add(transcript_json_path(rec.timestamp))
     add(context_path(rec.timestamp))
     add(tabnames_path(rec.timestamp))
+    add(voicedata_path(rec.timestamp))
     add(transcript_md_path(rec.timestamp))
     add(summary_md_path(rec.timestamp))
     for path in sorted(MARKS_DIR.rglob(f"mark-{rec.timestamp}-*.json")):
@@ -673,15 +679,19 @@ def list_customer_notes() -> list[CustomerNote]:
 
 
 def load_enroll_questions(ts: str) -> list[dict]:
-    from .tabnames import pending_questions
+    """The meeting's open questions: new voices the tab named (``tabnames``),
+    then more data for enrolled ones (``voicedata``, ``kind: "voicedata"``)."""
+    from . import tabnames, voicedata
 
-    path = tabnames_path(ts)
-    if not path.exists():
-        return []
-    try:
-        return pending_questions(ts, json.loads(path.read_text()))
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+    questions = []
+    for path, module in ((tabnames_path(ts), tabnames), (voicedata_path(ts), voicedata)):
+        if not path.exists():
+            continue
+        try:
+            questions += module.pending_questions(ts, json.loads(path.read_text()))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return questions
 
 
 def load_anonymous_speakers(path: Path | None) -> list[str]:
