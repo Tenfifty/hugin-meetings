@@ -738,7 +738,7 @@ def context_attendees(context) -> list[str]:
     return event_attendee_names(candidate.event) if candidate else []
 
 
-def speaker_allowlist(context) -> list[str]:
+def speaker_allowlist(context, roster: Iterable[str] = ()) -> list[str]:
     """Enrolled names a transcript of this session may be labelled with.
 
     Voice matching alone cannot say "nobody I know": an unknown voice lands
@@ -751,6 +751,10 @@ def speaker_allowlist(context) -> list[str]:
 
     Speakers whose meta has ``always_candidate: true`` (David) are candidates
     regardless. With no attendee list to go on, only those are.
+
+    ``roster`` adds the names the meeting tab showed (``tabnames.roster_names``):
+    the invitation misses people who joined on someone else's link, and one
+    invitee can bring several people to one computer or room.
     """
     always = []
     others = []
@@ -760,7 +764,7 @@ def speaker_allowlist(context) -> list[str]:
             continue
         (always if meta.get("always_candidate") else others).append(name)
 
-    attendees = context_attendees(context)
+    attendees = context_attendees(context) + list(roster)
     if not attendees:
         return always
 
@@ -855,6 +859,57 @@ def _dedup_echo(mic_entries: list[dict], sys_entries: list[dict]) -> list[dict]:
                 break
         if not is_echo:
             kept.append(mic_seg)
+    return kept
+
+
+# Whisper writes stock words ("Tack.", "Så.", "Ja.") or nothing over the
+# mic's noise floor, worst on the echo-cancelled track of a call through the
+# speakers: on 2026-12-09 most of a meeting's 64 mic segments were such, none
+# louder than 11 dB over the floor, while David's shortest real "Ja." reached
+# 14 dB. Only short texts are dropped: a longer one on a quiet stretch was
+# real speech with its words aligned off.
+MIC_VOICE_DB = 12.0
+MIC_DROP_MAX_WORDS = 2
+LEVEL_FRAME_S = 0.1
+
+
+def drop_voiceless_mic_segments(entries: list[dict], mic_audio: Path) -> list[dict]:
+    """Drop empty mic segments, and those of at most two words with no voice in them.
+
+    Voice energy is a 100 ms frame ``MIC_VOICE_DB`` over the track's noise
+    floor (its 20th percentile). What is dropped is printed.
+    """
+    import numpy as np
+
+    from .echo import SR, load_pcm
+
+    pcm = load_pcm(mic_audio)
+    hop = int(LEVEL_FRAME_S * SR)
+    frames = pcm[: len(pcm) // hop * hop].reshape(-1, hop)
+    if not len(frames):
+        return entries
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
+    floor = float(np.percentile(db, 20))
+    kept, dropped = [], []
+    for e in entries:
+        if e.get("channel") == "mic" and not e["text"].strip():
+            dropped.append(e)
+            continue
+        if e.get("channel") == "mic" and len(e["text"].split()) <= MIC_DROP_MAX_WORDS:
+            a = int(e["start"] / LEVEL_FRAME_S)
+            b = max(a + 1, int(np.ceil(e["end"] / LEVEL_FRAME_S)))
+            window = db[a:b]
+            if not len(window) or float(window.max()) < floor + MIC_VOICE_DB:
+                dropped.append(e)
+                continue
+        kept.append(e)
+    if dropped:
+        print(
+            f"    Dropped {len(dropped)} mic segment(s) with no voice in them "
+            f"(floor {floor:.1f} dB): "
+            + ", ".join(f"[{_fmt_time(e['start'])}] {e['text']!r}" for e in dropped),
+            flush=True,
+        )
     return kept
 
 
@@ -1058,6 +1113,7 @@ def process_part(
             )
 
         part_entries = merge_channels(results["mic"], results.get("sys"))
+        part_entries = drop_voiceless_mic_segments(part_entries, tracks["mic"][0])
         return _relabel_anonymous_entries(
             part_entries, part_index=part_index, use_part_suffix=use_part_suffix,
         )
@@ -1121,9 +1177,14 @@ def process_session(session_id: str, do_diarize: bool = True):
 
     if do_diarize:
         ensure_speaker_cache()
-    allowed_speakers = speaker_allowlist(context)
+    from . import tabnames
+
+    roster = tabnames.roster_names(session_id)
+    if roster:
+        print("  In the meeting tab: " + ", ".join(roster))
+    allowed_speakers = speaker_allowlist(context, roster)
     print(
-        "  Speaker candidates from calendar: "
+        "  Speaker candidates from calendar and tab: "
         + (", ".join(allowed_speakers) if allowed_speakers else "(none)")
     )
 
@@ -1181,6 +1242,8 @@ def process_session(session_id: str, do_diarize: bool = True):
         finally:
             tmp_path.unlink(missing_ok=True)
 
+    session_entries = name_from_tab(session_id, session_entries)
+
     out_json.write_text(json.dumps(session_entries, indent=2, ensure_ascii=False))
     print(f"  Wrote {out_json}")
 
@@ -1195,6 +1258,28 @@ def process_session(session_id: str, do_diarize: bool = True):
     meeting_context.record_applied(
         session_id, language=language, whisper_model=whisper_model_for(language),
     )
+
+
+def name_from_tab(session_id: str, entries: list[dict]) -> list[dict]:
+    """Names from the meeting tab's meters (``tabnames``), and its report.
+
+    The tab only helps: when it cannot be read, the transcript is written
+    without it and the failure is printed.
+    """
+    from . import tabnames
+
+    try:
+        named, report = tabnames.name_session(session_id, entries)
+        if report is None:
+            return entries
+        tabnames.write_report(session_id, report)
+    except Exception:
+        print("  Warning: naming from the meeting tab failed:", file=sys.stderr)
+        traceback.print_exc()
+        return entries
+    for line in tabnames.describe(report):
+        print(f"  {line}")
+    return named
 
 
 def find_unprocessed() -> list[str]:

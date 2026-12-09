@@ -1,0 +1,138 @@
+"""Naming speakers from the meeting tab's meters, on a synthetic meeting with a known answer."""
+
+import random
+
+from hugin_meetings import tabnames, tabs
+from hugin_meetings.tabnames import PartClock
+
+EPOCH = 1_796_810_745.0
+TAB = "20261209-110535-abc-defg-hij"
+
+
+def turns(seed, total=1800.0, share=0.1, length=(2.0, 12.0)):
+    """Random speaking turns covering about ``share`` of the meeting."""
+    rng = random.Random(seed)
+    out, t = [], rng.uniform(0, 60)
+    while t < total:
+        d = rng.uniform(*length)
+        out.append((t, min(t + d, total)))
+        t += d / share * rng.uniform(0.5, 1.5)
+    return out
+
+
+def meter(spans, lag=0.2, miss_under=1.5):
+    """Meter changes for spans: late by ``lag``, blind to short utterances."""
+    changes = []
+    for a, b in spans:
+        if b - a < miss_under:
+            continue
+        changes += [(EPOCH + a + lag, True), (EPOCH + b + lag, False)]
+    return changes
+
+
+def entries_for(label, spans, channel="sys"):
+    return [{"start": a, "end": b, "text": "x", "speaker": label, "channel": channel} for a, b in spans]
+
+
+def build(people: dict[str, list], labels: dict[str, list]):
+    participants = {
+        f"p/{i}": tabs.Participant(f"p/{i}", [name], {"list": meter(spans)})
+        for i, (name, spans) in enumerate(people.items())
+    }
+    timeline = tabs.TabTimeline(TAB, EPOCH - 60, EPOCH + 1900, participants)
+    entries = [e for label, spans in labels.items() for e in entries_for(label, spans)]
+    return entries, [PartClock(0.0, EPOCH)], [timeline]
+
+
+def test_one_to_one_names_and_a_question():
+    a, b, c = turns(1), turns(2), turns(3, share=0.02)
+    entries, clocks, tls = build(
+        {"Ada Lovelace": a, "Bob Kahn": b, "Cleo Shaw": c},
+        {"SPEAKER_0": a, "SPEAKER_1": b, "SPEAKER_2": c},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {"SPEAKER_0": "Ada Lovelace", "SPEAKER_1": "Bob Kahn", "SPEAKER_2": "Cleo Shaw"}
+    assert all(report["labels"][l]["f1"] > 0.8 for l in report["names"])
+    # Cleo speaks too little to learn a voice from; the other two are asked.
+    assert sorted(q["name"] for q in report["questions"]) == ["Ada Lovelace", "Bob Kahn"]
+    assert report["questions"][0]["label"] == "sys:Ada Lovelace"
+    named = tabnames.apply_names(entries, report["names"])
+    assert {e["speaker"] for e in named} == {"Ada Lovelace", "Bob Kahn", "Cleo Shaw"}
+    assert all(e["speaker_from"] == "tab" for e in named)
+
+
+def test_room_with_several_voices_names_none_of_them():
+    room_x, room_y, solo = turns(4), turns(5), turns(6)
+    entries, clocks, tls = build(
+        {"Room Gbg": sorted(room_x + room_y), "Solo Person": solo},
+        {"SPEAKER_0": room_x, "SPEAKER_1": room_y, "SPEAKER_2": solo},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    assert report["shared"] == ["Room Gbg"]
+    assert report["names"] == {"SPEAKER_2": "Solo Person"}
+
+
+def test_label_without_a_clear_meter_stays_anonymous():
+    a, unseen = turns(7), turns(8)
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": a, "SPEAKER_1": unseen})
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {"SPEAKER_0": "Ada Lovelace"}
+    assert not report["labels"]["SPEAKER_1"]["named"]
+
+
+def test_two_labels_for_one_participant_name_only_the_better():
+    # Diarization split one person into a long and a short label: one-to-one
+    # keeps the name on the better match only.
+    a = turns(9)
+    long, short = a[: len(a) * 3 // 4], a[len(a) * 3 // 4 :]
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": long, "SPEAKER_1": short})
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {"SPEAKER_0": "Ada Lovelace"}
+
+
+def test_voice_names_are_kept_and_disagreement_reported():
+    a, b = turns(10), turns(11)
+    entries, clocks, tls = build(
+        {"Ada Lovelace": a, "Bob Kahn": b},
+        {"Ada Lovelace": a, "Carl Wrong": b},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {}
+    assert report["disagreements"] == [{"voice": "Carl Wrong", "tab": "Bob Kahn", "f1": report["labels"]["Carl Wrong"]["f1"]}]
+
+
+def test_stuck_meter_and_excluded_names_are_ignored():
+    a = turns(12)
+    entries, clocks, tls = build({"David Fendrich": a}, {"SPEAKER_0": a})
+    assert tabnames.match(entries, clocks, tls, exclude_names={"David Fendrich"})["names"] == {}
+    # A meter that turned on once and stayed on.
+    tls[0].participants["p/0"].meters["list"] = [(EPOCH, True)]
+    assert tabnames.match(entries, clocks, tls)["names"] == {}
+
+
+def test_closed_panel_falls_back_to_the_tile():
+    a = turns(13)
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": a})
+    p = tls[0].participants["p/0"]
+    # The panel closes after 15 min and its meter sticks "on"; the tile goes on.
+    cut = EPOCH + 900
+    p.meters = {"list": [c for c in p.meters["list"] if c[0] < cut] + [(cut + 1, True)],
+                "tile": p.meters["list"]}
+    tls[0].panel = [(EPOCH - 60, True), (cut, False)]
+    assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] > 0.8
+    tls[0].panel = []
+    assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] < 0.6
+
+
+def test_later_parts_use_their_own_clock():
+    clocks = [PartClock(0.0, EPOCH), PartClock(1800.0, EPOCH + 1805.0)]
+    assert tabnames.to_epoch(10.0, clocks) == EPOCH + 10.0
+    assert tabnames.to_epoch(1810.0, clocks) == EPOCH + 1815.0
+
+
+def test_answers_take_questions_off_the_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(tabnames, "report_path", lambda ts: tmp_path / f"tabnames-{ts}.json")
+    report = {"questions": [{"label": "sys:Ada Lovelace"}, {"label": "sys:Bob Kahn"}], "answers": {}}
+    tabnames.write_report("20261209-110545", report)
+    tabnames.record_answer("20261209-110545", "sys:Ada Lovelace", "declined")
+    assert [q["label"] for q in tabnames.pending_questions("20261209-110545")] == ["sys:Bob Kahn"]

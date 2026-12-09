@@ -93,6 +93,7 @@ def test_lazy_import_traceback_does_not_pin_whisper(runtime, monkeypatch):
 
     wx.load_model = load
     monkeypatch.setattr(t, '_cleanup_pcm_wav', lambda path: None)
+    monkeypatch.setattr(t, 'drop_voiceless_mic_segments', lambda entries, path: entries)
     monkeypatch.setattr(t, 'load_alignment_model', lambda device, language: True)
     monkeypatch.setattr(t, 'align_transcription', align)
     t.process_part(Path('mic'), None, part_index=1, use_part_suffix=False, language='sv',
@@ -196,6 +197,7 @@ def test_part_releases_whisper_before_alignment_and_keeps_devices_independent(ru
     monkeypatch.setattr(t, '_ready_speaker_metas', lambda: [])
     monkeypatch.setattr(t, 'is_silent', lambda path: False)
     monkeypatch.setattr(t, '_cleanup_pcm_wav', lambda path: None)
+    monkeypatch.setattr(t, 'drop_voiceless_mic_segments', lambda entries, path: entries)
     monkeypatch.setattr(t, 'cancel_echo', lambda mic, sys_, out: None)
     def align(path, result, device, language):
         assert references[0]() is None

@@ -1,10 +1,18 @@
 # Hugin for Chrome (prototype)
 
-Logs a Google Meet or Teams tab for hugin-meetings. Click the black bird in a Meet or Teams tab to
-start, click again to stop; closing the tab or leaving Meet also stops it.
-Not yet connected to the recorder: this phase collects raw data from real
-meetings so the extractors (who speaks, who is present, when the call ends)
-can be written against it.
+Logs a Google Meet or Teams tab for hugin-meetings. Click the black bird in a
+Meet or Teams tab to start, click again to stop; closing the tab or leaving
+Meet also stops it.
+
+The click also drives the recorder (`hugin_meetings/tabs.py`): the host
+starts the tray if it is not running, the tray starts a recording (or joins
+the one going), asks no stop questions while the tab is live, and stops the
+recording with a notification when Meet shows its end screen or the session
+stops. The pipeline then uses the tab's timeline to find the calendar event
+by its Meet code, to let the people in the meeting be named by voice, and
+to name the remaining speakers from the meters (`hugin_meetings/tabnames.py`,
+dry run: `hugin-meet-tabnames <recording>`). The end screen and the meters
+are read on Meet only; on Teams the tab still logs everything for debugging.
 
 ## Install
 
@@ -12,7 +20,8 @@ can be written against it.
 ./install.sh
 ```
 
-registers the native-messaging host with Google Chrome. Then open
+registers the native-messaging host (`hugin-meet-tabhost`, from the
+hugin-meetings package, so install that first) with Google Chrome. Then open
 `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and
 pick `extension/`. The `key` in `manifest.json` pins the extension id to
 `hmohegcflliaolhabbeaejjbjjkfiidi`, which the host registration allows.
@@ -24,8 +33,15 @@ whether the new code is running. Each session's `start` record carries it.
 
 ## What it writes
 
-`~/out/hugin-tab/<YYYYMMDD-HHMMSS>-<meet-code>/` (override with
-`HUGIN_TAB_OUT`), one directory per click:
+One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>` (`teams` for Teams):
+
+- the timeline, the records below less the debug-only ones (`attr`, `text`,
+  `children`, `mutation_summary`, `dom`, `shot_sample`, `state_videos`), in
+  the state dir while written and in the archive,
+  `<archive_root>/hugin-meetings/tab/YYYY/<tab>.jsonl`, once it stops
+- the link to the recorder, `<state_dir>/tab/links/<tab>.json`: `status`
+  active or ended, refreshed every 5 s
+- the debug log, `~/out/hugin-tab/<tab>/` (override with `HUGIN_TAB_OUT`):
 
 - `events.jsonl`: every record in arrival order, `t` in epoch ms. Exact
   audio start for lining these up with a recording: the recorder's
@@ -56,6 +72,6 @@ whether the new code is running. Each session's `start` record carries it.
 - `extension/background.js`: service worker, one native port per logged tab
 - `extension/content.js`: what is read from the Meet page; tuning constants
   at the top
-- `host/hugin_meet_tab_host.py`: the native host, standard library only
+- the native host is `hugin_meetings/tabhost.py` in the package, its tests
+  `tests/test_tabhost.py`
 - `make_icons.py`: renders `extension/icons/`: the black bird emoji on a light purple disc
-- `tests/`: host tests (`pytest frontends/chrome/tests`)

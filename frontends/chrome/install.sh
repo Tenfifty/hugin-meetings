@@ -5,12 +5,16 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-host="$here/host/hugin_meet_tab_host.py"
+# The host is part of the hugin-meetings package (hugin_meetings.tabhost), so
+# it shares the config: where the timeline and the recorder's links go.
+host=$(command -v hugin-meet-tabhost) || {
+  echo "hugin-meet-tabhost is not on PATH: install hugin-meetings first" >&2
+  exit 1
+}
 # Fixed by the "key" in extension/manifest.json.
 ext_id=hmohegcflliaolhabbeaejjbjjkfiidi
 dir="$HOME/.config/google-chrome/NativeMessagingHosts"
 
-chmod +x "$host"
 mkdir -p "$dir"
 cat > "$dir/se.fendrich.hugin_meet_tab.json" <<EOF
 {

@@ -261,3 +261,48 @@ class GwsConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MeetCodeFromTabTests(unittest.TestCase):
+    def window(self, codes=frozenset()):
+        start = datetime(2026, 12, 9, 13, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 9, 14, tzinfo=timezone.utc)
+        return calendar_match.MatchWindow(start, end, end - start, meet_codes=codes)
+
+    def event(self, summary, link=None):
+        event = {
+            "summary": summary,
+            "start": {"dateTime": "2026-12-09T13:00:00+00:00"},
+            "end": {"dateTime": "2026-12-09T14:00:00+00:00"},
+        }
+        if link:
+            event["hangoutLink"] = link
+        return event
+
+    def test_event_meet_code_from_link_or_conference_data(self) -> None:
+        self.assertEqual(
+            calendar_match.event_meet_code({"hangoutLink": "https://meet.google.com/abc-defg-hij"}),
+            "abc-defg-hij",
+        )
+        self.assertEqual(
+            calendar_match.event_meet_code({"conferenceData": {"entryPoints": [
+                {"uri": "tel:+46-8-123"}, {"uri": "https://meet.google.com/xyz-wvut-srq?hs=1"}]}}),
+            "xyz-wvut-srq",
+        )
+        self.assertIsNone(calendar_match.event_meet_code({"location": "Room 4"}))
+
+    def test_the_tabs_meet_code_names_the_meeting(self) -> None:
+        calendar = {"id": "primary", "primary": True}
+        window = self.window(frozenset({"abc-defg-hij"}))
+        right = calendar_match.score_event(self.event("Sync", "https://meet.google.com/abc-defg-hij"), calendar, window)
+        other = calendar_match.score_event(self.event("Other sync", "https://meet.google.com/zzz-zzzz-zzz"), calendar, window)
+        self.assertTrue(right.tab_match)
+        self.assertFalse(other.tab_match)
+        self.assertIn("Meet code abc-defg-hij from the logged tab", right.reasons)
+        self.assertEqual(calendar_match.confidence_label(right.score), "high")
+        # It outranks even a declined-or-not answer and external attendees.
+        other.response_status = "accepted"
+        right.response_status = "needsAction"
+        ranked = calendar_match.dedupe_candidates([other, right])
+        self.assertEqual(ranked, [right, other])
+        self.assertTrue(calendar_match.deserialize_candidate(calendar_match.serialize_candidate(right)).tab_match)

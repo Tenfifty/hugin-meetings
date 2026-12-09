@@ -51,6 +51,8 @@ hugin-meet-match-calendar = "hugin_meetings.calendar_match:main"
 hugin-meet-tui = "hugin_meetings.tui:main"
 hugin-meet-slack-post = "hugin_meetings.slack_post:main"
 hugin-meet-live = "hugin_meetings.live:main"
+hugin-meet-tabhost = "hugin_meetings.tabhost:main"
+hugin-meet-tabnames = "hugin_meetings.tabnames:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,452 @@
+"""Name transcript speakers from the meeting tab's audio-level meters.
+
+Meet shows a level meter per participant. Laid over the transcript on a
+0.1 s grid, a remote participant's meter is on when a diarization label on
+the sys channel speaks: on 2026-12-09 the right pairs scored an F1 of
+0.67-0.81 and the next best under 0.15. That decides names only under
+conditions with margin for noise, because the meter misses short utterances
+and a voice from the room can land in the wrong turn:
+
+- only the sys channel (the mic is David, and its echo);
+- only labels with ``MIN_SPEECH_SECONDS`` of speech;
+- one to one: the participant is the label's best match, at ``MIN_F1`` or
+  more and ``MIN_MARGIN`` ahead of its second, and the label is the
+  participant's best;
+- a participant who is the best match of several labels that each speak
+  for a minute is a shared computer or a conference room: none of those
+  labels is named from it.
+
+A label the voice already named keeps its name; it still claims its
+participant, and a disagreement between the two is reported. A label named
+here gets ``speaker_from: "tab"`` in the transcript.
+
+The stricter of these matches become enrollment questions, which the TUI
+asks: the name alone is not enough to learn a voice from. The report and the
+answers are kept in ``tabnames-<session>.json`` beside the transcript JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from . import tabs
+
+STEP = 0.1  # s
+# Meet's meter trails the audio by 0.1-0.25 s (2026-12-09, exact starts).
+METER_LAG = 0.15
+MIN_SPEECH_SECONDS = 10.0
+# A meter that hardly changed, or is on most of the time, is stuck: one that
+# stood "on" through a meeting would still score F1 0.5 against a talkative
+# owner. A real one flickers within each turn (Joel, 21 s of speech: 142
+# changes on 2026-12-09) and is off most of the time.
+MIN_METER_CHANGES = 4
+MAX_ON_FRACTION = 0.8
+MIN_F1 = 0.4
+MIN_MARGIN = 0.15
+SHARED_MIN_SPEECH_SECONDS = 60.0
+# Enrollment questions: a clearer match, and enough speech to learn from.
+ENROLL_MIN_F1 = 0.6
+ENROLL_MIN_MARGIN = 0.3
+ENROLL_MIN_SPEECH_SECONDS = 60.0
+# The first part's start when the recording predates the start sidecars:
+# the session id is the second before ffmpeg starts, and on 2026-12-09 the
+# mic began 0.26 s and the sys track 0.46 s after it.
+FALLBACK_MIC_DELAY = 0.26
+FALLBACK_SYS_DELAY = 0.46
+
+
+def report_path(session_id: str) -> Path:
+    from .pipeline import tabnames_path
+
+    return tabnames_path(session_id)
+
+
+# --- where each part sits on the wall clock ---------------------------------
+
+
+@dataclass
+class PartClock:
+    """Session time ``offset`` (where the part starts in the transcript) and
+    the epoch of the sys track's first sample."""
+
+    offset: float
+    sys_epoch: float
+
+
+def part_start_epoch(part: Path | None) -> float | None:
+    from .recording import start_sidecar_path
+
+    if part is None:
+        return None
+    path = start_sidecar_path(part)
+    try:
+        return float(json.loads(path.read_text())["start_epoch"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def part_clocks(session_id: str) -> list[PartClock]:
+    """One clock per mic part, offsets as ``transcribe.process_session`` lays them."""
+    from .pipeline import audio_duration, parse_raw_audio_part, raw_audio_session
+
+    session = raw_audio_session(session_id)
+    if session is None:
+        return []
+    sys_by_index = {
+        info.part: path
+        for path in session.sys_parts
+        if (info := parse_raw_audio_part(path)) is not None
+    }
+    session_epoch = datetime.strptime(session_id, "%Y%m%d-%H%M%S").timestamp()
+    clocks, offset = [], 0.0
+    for mic in session.mic_parts:
+        info = parse_raw_audio_part(mic)
+        if info is None:
+            continue
+        sys_part = sys_by_index.get(info.part)
+        sys_epoch = part_start_epoch(sys_part)
+        if sys_epoch is None:
+            mic_epoch = part_start_epoch(mic)
+            sys_epoch = (
+                mic_epoch + FALLBACK_SYS_DELAY - FALLBACK_MIC_DELAY
+                if mic_epoch is not None
+                else session_epoch + offset + FALLBACK_SYS_DELAY
+            )
+        clocks.append(PartClock(offset, sys_epoch))
+        offset += max(audio_duration(mic), audio_duration(sys_part))
+    return clocks
+
+
+def to_epoch(t: float, clocks: list[PartClock]) -> float:
+    clock = clocks[0]
+    for c in clocks:
+        if c.offset <= t:
+            clock = c
+    return clock.sys_epoch + (t - clock.offset)
+
+
+# --- the match ----------------------------------------------------------------
+
+
+def speech_masks(entries: list[dict], clocks: list[PartClock], grid: np.ndarray) -> dict[str, np.ndarray]:
+    """Sys-channel speech per speaker label on the grid."""
+    masks: dict[str, np.ndarray] = {}
+    for e in entries:
+        if e.get("channel") != "sys":
+            continue
+        a = np.searchsorted(grid, to_epoch(float(e["start"]), clocks))
+        b = np.searchsorted(grid, to_epoch(float(e["end"]), clocks))
+        if b <= a:
+            continue
+        mask = masks.setdefault(str(e["speaker"]), np.zeros(len(grid), dtype=bool))
+        mask[a:b] = True
+    return masks
+
+
+def step_mask(changes: list[tuple[float, bool]], grid: np.ndarray, default: bool) -> np.ndarray:
+    """A state held from each change to the next; ``default`` before the first
+    change, and everywhere when nothing was recorded (older timelines)."""
+    if not changes:
+        return np.full(len(grid), default)
+    ts = np.array([c[0] for c in changes])
+    states = np.array([c[1] for c in changes])
+    idx = np.searchsorted(ts, grid, side="right") - 1
+    return np.where(idx >= 0, states[np.clip(idx, 0, None)], default)
+
+
+def source_mask(changes: list[tuple[float, bool]], grid: np.ndarray, end: float) -> tuple[np.ndarray, np.ndarray]:
+    """(speaking, known) for one meter, moved back by its lag."""
+    if len(changes) < MIN_METER_CHANGES:
+        empty = np.zeros(len(grid), dtype=bool)
+        return empty, empty
+    shifted = [(t - METER_LAG, on) for t, on in changes]
+    known = (grid >= shifted[0][0]) & (grid <= end)
+    on = step_mask(shifted, grid, False) & known
+    if on.sum() > MAX_ON_FRACTION * max(1, known.sum()):
+        empty = np.zeros(len(grid), dtype=bool)
+        return empty, empty
+    return on, known
+
+
+def meter_mask(
+    participant: tabs.Participant, timeline: tabs.TabTimeline, grid: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """(speaking, known) on the grid.
+
+    The People panel's meter while the panel is open (it scored 0.66-0.80
+    on 2026-12-09, the tiles as low as 0.18); the tile's where the panel
+    tells nothing and the tab is shown.
+    """
+    on_l, known_l = source_mask(participant.meters.get("list", []), grid, timeline.end)
+    known_l &= step_mask(timeline.panel, grid, True)
+    on_t, known_t = source_mask(participant.meters.get("tile", []), grid, timeline.end)
+    known_t &= step_mask(timeline.visible, grid, True) & ~known_l
+    return (on_l & known_l) | (on_t & known_t), known_l | known_t
+
+
+def f1(speech: np.ndarray, on: np.ndarray, known: np.ndarray) -> float:
+    sp = speech & known
+    tp = int((sp & on).sum())
+    if tp == 0:
+        return 0.0
+    precision = tp / int((on & known).sum())
+    recall = tp / int(sp.sum())
+    return 2 * precision * recall / (precision + recall)
+
+
+def is_anonymous(label: str) -> bool:
+    from .pipeline import SPEAKER_RE
+
+    return bool(SPEAKER_RE.match(label))
+
+
+def match(
+    entries: list[dict],
+    clocks: list[PartClock],
+    timelines: list[tabs.TabTimeline],
+    *,
+    exclude_names: set[str] = frozenset(),
+) -> dict:
+    """The report: scores, names for labels, shared participants, questions."""
+    if not entries or not clocks or not timelines:
+        return {"labels": {}, "names": {}, "shared": [], "disagreements": [], "questions": []}
+    start = to_epoch(0.0, clocks)
+    end = to_epoch(max(float(e["end"]) for e in entries), clocks)
+    grid = start + np.arange(int((end - start) / STEP) + 1) * STEP
+
+    speech = speech_masks(entries, clocks, grid)
+    seconds = {label: float(mask.sum() * STEP) for label, mask in speech.items()}
+
+    people: dict[str, tuple[str, np.ndarray, np.ndarray]] = {}
+    for timeline in timelines:
+        for pid, p in timeline.participants.items():
+            if not p.meters or not p.name or p.name in exclude_names:
+                continue
+            on, known = meter_mask(p, timeline, grid)
+            if not known.any():
+                continue
+            key = f"{timeline.tab}/{pid}"
+            people[key] = (p.name, on, known)
+
+    scores = {
+        label: {key: f1(mask, on, known) for key, (_, on, known) in people.items()}
+        for label, mask in speech.items()
+        if seconds[label] >= MIN_SPEECH_SECONDS
+    }
+    best_of_label = {}
+    for label, row in scores.items():
+        ranked = sorted(row.items(), key=lambda kv: kv[1], reverse=True)
+        if not ranked:
+            continue
+        (key, best), second = ranked[0], (ranked[1][1] if len(ranked) > 1 else 0.0)
+        best_of_label[label] = (key, best, second)
+    best_label_of = {}
+    for key in people:
+        column = [(label, row[key]) for label, row in scores.items()]
+        if column:
+            best_label_of[key] = max(column, key=lambda kv: kv[1])[0]
+
+    shared = set()
+    for key in people:
+        heavy = [
+            label for label, (k, best, _) in best_of_label.items()
+            if k == key and best >= MIN_F1 and seconds[label] >= SHARED_MIN_SPEECH_SECONDS
+        ]
+        if len(heavy) >= 2:
+            shared.add(key)
+
+    labels, names, disagreements, questions = {}, {}, [], []
+    for label, (key, best, second) in sorted(best_of_label.items()):
+        name = people[key][0]
+        labels[label] = {
+            "participant": name,
+            "f1": round(best, 3),
+            "second_f1": round(second, 3),
+            "speech_seconds": round(seconds[label], 1),
+        }
+        confident = (
+            best >= MIN_F1
+            and best - second >= MIN_MARGIN
+            and best_label_of.get(key) == label
+            and key not in shared
+        )
+        labels[label]["named"] = confident
+        if not confident:
+            continue
+        if not is_anonymous(label):
+            if label != name:
+                disagreements.append({"voice": label, "tab": name, "f1": round(best, 3)})
+            continue
+        names[label] = name
+        if (
+            best >= ENROLL_MIN_F1
+            and best - second >= ENROLL_MIN_MARGIN
+            and seconds[label] >= ENROLL_MIN_SPEECH_SECONDS
+        ):
+            questions.append({
+                "label": f"sys:{name}",
+                "from_label": f"sys:{label}",
+                "name": name,
+                "f1": round(best, 3),
+                "second_f1": round(second, 3),
+                "speech_seconds": round(seconds[label], 1),
+            })
+    return {
+        "labels": labels,
+        "names": names,
+        "shared": sorted(people[k][0] for k in shared),
+        "disagreements": disagreements,
+        "questions": questions,
+    }
+
+
+def apply_names(entries: list[dict], names: dict[str, str]) -> list[dict]:
+    out = []
+    for e in entries:
+        if e.get("channel") == "sys" and e.get("speaker") in names:
+            e = {**e, "speaker": names[e["speaker"]], "speaker_from": "tab"}
+        out.append(e)
+    return out
+
+
+def recording_span(session_id: str, clocks: list[PartClock]) -> tuple[float, float] | None:
+    from .pipeline import audio_duration, raw_audio_session
+
+    session = raw_audio_session(session_id)
+    if session is None or not clocks:
+        return None
+    seconds = max(
+        sum(audio_duration(p) for p in session.mic_parts),
+        sum(audio_duration(p) for p in session.sys_parts),
+    )
+    start = clocks[0].sys_epoch
+    return start, start + seconds
+
+
+def session_timelines(session_id: str, clocks: list[PartClock] | None = None) -> list[tabs.TabTimeline]:
+    clocks = part_clocks(session_id) if clocks is None else clocks
+    span = recording_span(session_id, clocks)
+    if span is None:
+        return []
+    return [tabs.parse_timeline(p) for p in tabs.find_timelines(*span)]
+
+
+def roster_names(session_id: str) -> list[str]:
+    """Everyone the meeting tabs showed during the recording; [] on any failure."""
+    try:
+        names = []
+        for timeline in session_timelines(session_id):
+            names += [n for n in timeline.roster_names() if n not in names]
+        return names
+    except Exception as exc:  # the tab is a help, never a reason to stop
+        print(f"  Warning: could not read meeting-tab timelines: {exc}", file=sys.stderr)
+        return []
+
+
+def always_candidate_names() -> set[str]:
+    from .transcribe import _ready_speaker_metas
+
+    return {
+        meta["display_name"]
+        for _, meta in _ready_speaker_metas()
+        if meta.get("always_candidate") and meta.get("display_name")
+    }
+
+
+def name_session(session_id: str, entries: list[dict]) -> tuple[list[dict], dict | None]:
+    """Name what the tab can name, and the report; (entries, None) without a tab."""
+    clocks = part_clocks(session_id)
+    timelines = session_timelines(session_id, clocks)
+    if not timelines:
+        return entries, None
+    report = match(entries, clocks, timelines, exclude_names=always_candidate_names())
+    report["timelines"] = [t.tab for t in timelines]
+    report["answers"] = {}
+    return apply_names(entries, report["names"]), report
+
+
+def write_report(session_id: str, report: dict) -> Path:
+    path = report_path(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    tmp.replace(path)
+    return path
+
+
+def load_report(session_id: str) -> dict | None:
+    try:
+        return json.loads(report_path(session_id).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def pending_questions(session_id: str, report: dict | None = None) -> list[dict]:
+    report = load_report(session_id) if report is None else report
+    if not report:
+        return []
+    answers = report.get("answers") or {}
+    return [q for q in report.get("questions") or [] if q["label"] not in answers]
+
+
+def record_answer(session_id: str, label: str, answer: str) -> None:
+    """``answer``: "enrolled" or "declined"."""
+    report = load_report(session_id)
+    if report is None:
+        raise FileNotFoundError(report_path(session_id))
+    report.setdefault("answers", {})[label] = answer
+    write_report(session_id, report)
+
+
+def describe(report: dict) -> list[str]:
+    lines = [f"Tab timelines: {', '.join(report.get('timelines') or []) or '(none)'}"]
+    for label, row in report["labels"].items():
+        mark = "->" if label in report["names"] else ("ok" if row["named"] else "  ")
+        lines.append(
+            f"  {mark} sys:{label:<22} {row['participant']:<26} F1 {row['f1']:.2f} "
+            f"(next {row['second_f1']:.2f}), {row['speech_seconds']:.0f} s"
+        )
+    for name in report["shared"]:
+        lines.append(f"  shared computer or room, not used for names: {name}")
+    for d in report["disagreements"]:
+        lines.append(f"  voice says {d['voice']}, tab says {d['tab']} (F1 {d['f1']:.2f})")
+    for q in report["questions"]:
+        lines.append(f"  enrollment question: {q['from_label']} as {q['name']}")
+    return lines
+
+
+def main() -> int:
+    from .pipeline import transcript_json_path, transcript_md_path
+    from .transcribe import format_transcript
+
+    parser = argparse.ArgumentParser(
+        description="Name a transcript's speakers from the meeting tab (dry run unless --apply)"
+    )
+    parser.add_argument("session", help="Recording session id, YYYYmmdd-HHMMSS")
+    parser.add_argument("--apply", action="store_true",
+                        help="Write the names into the transcript and keep the report")
+    args = parser.parse_args()
+
+    path = transcript_json_path(args.session)
+    entries = json.loads(path.read_text())
+    named, report = name_session(args.session, entries)
+    if report is None:
+        print("No meeting-tab timeline overlaps this recording.")
+        return 1
+    print("\n".join(describe(report)))
+    if args.apply:
+        path.write_text(json.dumps(named, indent=2, ensure_ascii=False))
+        transcript_md_path(args.session).write_text(format_transcript(named, args.session))
+        print(f"Wrote {path} and {write_report(args.session, report)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

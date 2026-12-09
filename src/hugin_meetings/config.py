@@ -109,6 +109,16 @@ class MeetingsConfig(SharedConfig):
         return self.archive_dir("hugin-meetings") / "marks"
 
     @property
+    def tab_dir(self) -> Path:
+        """Finished meeting-tab timelines from the Chrome extension (``tabs.py``): write-once archive."""
+        return self.archive_dir("hugin-meetings") / "tab"
+
+    @property
+    def tab_state_dir(self) -> Path:
+        """Tab timelines still being written, and the link files the recorder reads."""
+        return self.state_dir / "tab"
+
+    @property
     def live_state_dir(self) -> Path:
         """One directory per live run: what it wrote, with times, and where a reader was."""
         return self.state_dir / "live"

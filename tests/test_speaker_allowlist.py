@@ -114,6 +114,14 @@ def test_allowlist_without_attendees_is_only_always(speakers):
     assert transcribe.speaker_allowlist(None) == ["David Fendrich"]
 
 
+def test_roster_from_the_tab_adds_to_the_invitation(speakers):
+    ctx = _context(attendees=[{"displayName": "Charlotte Eriksson"}])
+    assert transcribe.speaker_allowlist(ctx, ["Johannes Öhlin"]) == [
+        "David Fendrich", "Charlotte Eriksson", "Johannes Öhlin"]
+    # Without a calendar event the tab alone decides.
+    assert transcribe.speaker_allowlist(None, ["Johannes Öhlin"]) == ["David Fendrich", "Johannes Öhlin"]
+
+
 def test_allowlist_skips_not_ready(speakers):
     ctx = _context(attendees=[{"displayName": "Not Ready"}])
     assert transcribe.speaker_allowlist(ctx) == ["David Fendrich"]

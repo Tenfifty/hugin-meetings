@@ -275,15 +275,16 @@ def do_enrollment(transcript_path: Path, assignments: list[tuple[str, str]]):
 
 
 def warn_names_not_invited(session_id: str, names: list[str]) -> list[str]:
-    """Print a warning for each name absent from the session's calendar attendees.
+    """Print a warning for each name absent from the calendar attendees and the meeting tab.
 
     Returns the names warned about. Silent when the session has no context or
     the event has no attendee list — there is nothing to check against then.
     """
     from . import context as meeting_context
+    from .tabnames import roster_names
     from .transcribe import attendee_matches_speaker, context_attendees
 
-    attendees = context_attendees(meeting_context.load_context(session_id))
+    attendees = context_attendees(meeting_context.load_context(session_id)) + roster_names(session_id)
     if not attendees:
         return []
     missing = [
@@ -292,7 +293,7 @@ def warn_names_not_invited(session_id: str, names: list[str]) -> list[str]:
     ]
     for n in missing:
         print(
-            f"  WARNING: '{n}' is not among the calendar attendees "
+            f"  WARNING: '{n}' is not among the calendar attendees or in the meeting tab "
             f"({', '.join(attendees)}). Enrolled anyway — check that this is the right person."
         )
     return missing

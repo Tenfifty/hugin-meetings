@@ -80,6 +80,9 @@ class MatchWindow:
     end: datetime
     duration: timedelta
     text: str = ""
+    # Google Meet codes of the meeting tabs logged during the window
+    # (``tabs.py``). An event whose Meet link has one of them is the meeting.
+    meet_codes: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -92,6 +95,8 @@ class Candidate:
     response_status: str
     score: float
     reasons: list[str]
+    # The event's Meet link carries the code of a tab logged during the window.
+    tab_match: bool = False
 
     @property
     def external_attendees(self) -> list[str]:
@@ -135,7 +140,10 @@ def load_transcript(path: Path) -> MatchWindow:
     text = path.read_text()
     start = transcript_start_from_name(path)
     duration = transcript_duration(path, text)
-    return MatchWindow(start, start + duration, duration, text)
+    return MatchWindow(
+        start, start + duration, duration, text,
+        meet_codes=window_meet_codes(start, start + duration),
+    )
 
 
 def session_window(session: "RawAudioSession") -> MatchWindow:
@@ -152,7 +160,19 @@ def session_window(session: "RawAudioSession") -> MatchWindow:
     if seconds <= 0:
         raise GwsError(f"No audio duration for session {session.session_id}")
     duration = timedelta(seconds=seconds)
-    return MatchWindow(start, start + duration, duration)
+    return MatchWindow(start, start + duration, duration, meet_codes=window_meet_codes(start, start + duration))
+
+
+def window_meet_codes(start: datetime, end: datetime) -> frozenset[str]:
+    """Meet codes of the tab timelines that overlap a window; empty on any failure."""
+    from . import tabs
+
+    try:
+        paths = tabs.find_timelines(start.timestamp(), end.timestamp())
+    except Exception as exc:  # a broken tab archive must not stop calendar matching
+        print(f"Warning: could not read meeting-tab timelines: {exc}", file=sys.stderr)
+        return frozenset()
+    return frozenset(c for c in (tabs.meet_code(p.stem) for p in paths) if c)
 
 
 def match_window(
@@ -184,6 +204,7 @@ def serialize_candidate(candidate: Candidate) -> dict[str, Any]:
         "response_status": candidate.response_status,
         "score": candidate.score,
         "reasons": candidate.reasons,
+        "tab_match": candidate.tab_match,
     }
 
 
@@ -197,6 +218,7 @@ def deserialize_candidate(payload: dict[str, Any]) -> Candidate:
         response_status=payload.get("response_status", "needsAction"),
         score=float(payload.get("score", 0.0)),
         reasons=payload.get("reasons") or [],
+        tab_match=bool(payload.get("tab_match")),
     )
 
 
@@ -444,6 +466,12 @@ def score_event(
         score += 4.0
         reasons.append("conference link")
 
+    code = event_meet_code(event)
+    tab_match = bool(code and code in window.meet_codes)
+    if tab_match:
+        score += TAB_MATCH_BONUS
+        reasons.append(f"Meet code {code} from the logged tab")
+
     if event.get("location"):
         score += 2.0
         reasons.append("location set")
@@ -463,15 +491,35 @@ def score_event(
         response_status=response_status,
         score=score,
         reasons=reasons,
+        tab_match=tab_match,
     )
 
 
-def candidate_sort_key(candidate: Candidate) -> tuple[int, bool, float]:
+# Enough on its own for "high" (confidence_label): the tab names the meeting.
+TAB_MATCH_BONUS = 120.0
+MEET_LINK_CODE_RE = re.compile(r"meet\.google\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})")
+
+
+def event_meet_code(event: dict[str, Any]) -> str | None:
+    """The Google Meet code of an event, from its hangoutLink or conference data."""
+    links = [event.get("hangoutLink") or ""]
+    for entry in (event.get("conferenceData") or {}).get("entryPoints") or []:
+        links.append(entry.get("uri") or "")
+    for link in links:
+        m = MEET_LINK_CODE_RE.search(link)
+        if m:
+            return m.group(1)
+    return None
+
+
+def candidate_sort_key(candidate: Candidate) -> tuple[bool, int, bool, float]:
     # After the user's own answer, a meeting with people from outside beats one
     # with colleagues only, whatever the score. Of two overlapping meetings the
     # external one is usually the one attended, and the room booked for a
     # meeting is itself a colleagues-only event that scores just as well.
+    # The Meet code from the tab beats all of it: it names the meeting.
     return (
+        candidate.tab_match,
         response_priority(candidate.response_status),
         bool(candidate.external_attendees),
         candidate.score,

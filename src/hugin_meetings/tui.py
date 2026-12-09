@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import curses
 import io
+import json
 import os
 import subprocess
 import textwrap
@@ -30,6 +31,8 @@ class AudioTui:
         self.message = ""
         self.log_lines: list[str] = []
         self.enroll_module = None
+        # Enrollment questions answered "later" in this run, not asked again in it.
+        self.postponed: set[tuple[str, str]] = set()
 
     def refresh(self) -> None:
         self.recordings = audio_pipeline.scan_recordings()
@@ -64,6 +67,7 @@ class AudioTui:
         curses.init_pair(4, curses.COLOR_RED, -1)
         curses.init_pair(5, curses.COLOR_CYAN, -1)
 
+        self.ask_enroll_questions(stdscr)
         while True:
             self.draw_main(stdscr)
             key = stdscr.getch()
@@ -77,6 +81,10 @@ class AudioTui:
             elif key in (ord("r"), ord("R")):
                 self.refresh()
                 self.set_message("Refreshed meeting list.")
+                self.ask_enroll_questions(stdscr)
+            elif key == ord("?"):
+                self.postponed.clear()
+                self.ask_enroll_questions(stdscr)
             elif key in (ord("l"), ord("L")):
                 rec = self.selected_recording()
                 if rec:
@@ -111,15 +119,19 @@ class AudioTui:
             return self.overview
         unverified = sum(1 for rec in self.recordings if rec.needs_verification)
         unprocessed = sum(1 for rec in self.recordings if rec.ready_for_pipeline)
+        questions = sum(len(rec.enroll_questions) for rec in self.recordings)
         interrupted = sum(1 for rec in self.recordings if rec.recording_state == "interrupted")
         header = (
             f"Hugin Audio TUI  |  meetings: {len(self.recordings)}  "
             f"to verify: {unverified}  verified, not processed: {unprocessed}"
             + (f"  INTERRUPTED: {interrupted}" if interrupted else "")
+            + (f"  enroll?: {questions} (?: ask)" if questions else "")
         )
         rows = []
         for rec in self.recordings:
             enroll = f" anon:{len(rec.anonymous_speakers)}" if rec.anonymous_speakers else ""
+            if rec.enroll_questions:
+                enroll += f" enroll?:{len(rec.enroll_questions)}"
             customer_label = self.customer_label(rec)
             part_label = f"p{rec.raw_part_count}" if rec.raw_part_count else "--"
             recording = f"[{rec.recording_state}] " if rec.recording_state else ""
@@ -492,6 +504,105 @@ class AudioTui:
             for line in output.splitlines():
                 self.append_log(line)
         self.set_message(f"Enrolled {len(assignments)} speaker mapping(s).")
+
+    def ask_enroll_questions(self, stdscr) -> None:
+        """Ask the meeting tab's enrollment questions, one screen each.
+
+        A name from the tab is enough for the transcript, not for learning a
+        voice (``tabnames.py``), so each is put to David: yes enrolls, no is
+        kept and never asked again, later skips it until the next run or ``?``.
+        """
+        from . import tabnames
+
+        pending = [
+            (rec, q)
+            for rec in self.recordings
+            for q in rec.enroll_questions
+            if (rec.timestamp, q["label"]) not in self.postponed
+        ]
+        for number, (rec, question) in enumerate(pending, start=1):
+            answer = self.ask_enroll_question(stdscr, rec, question, number, len(pending))
+            if answer == "quit":
+                break
+            if answer == "later":
+                self.postponed.add((rec.timestamp, question["label"]))
+                continue
+            if answer == "yes":
+                if not self.enroll_from_question(stdscr, rec, question):
+                    self.postponed.add((rec.timestamp, question["label"]))
+                    continue
+                tabnames.record_answer(rec.timestamp, question["label"], "enrolled")
+            else:
+                tabnames.record_answer(rec.timestamp, question["label"], "declined")
+                self.set_message(f"Will not ask about {question['name']} in {rec.timestamp} again.")
+        self.refresh()
+
+    def ask_enroll_question(self, stdscr, rec, question: dict, number: int, total: int) -> str:
+        channel, speaker = question["label"].split(":", 1)
+        examples = []
+        if rec.transcript_json and rec.transcript_json.exists():
+            entries = json.loads(rec.transcript_json.read_text())
+            texts = [e["text"] for e in entries if e.get("channel") == channel and e.get("speaker") == speaker]
+            examples = sorted(texts, key=len, reverse=True)[:4]
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            lines = [
+                (f"Enrollment question {number} of {total}", curses.A_BOLD),
+                ("", 0),
+                (f"Meeting {rec.timestamp}  {rec.title}", curses.color_pair(5)),
+                ("", 0),
+                (
+                    f"In the meeting tab, {question['name']}'s meter was on when "
+                    f"{question['from_label']} spoke: F1 {question['f1']:.2f}, next best "
+                    f"{question['second_f1']:.2f}, {question['speech_seconds'] / 60:.1f} min of speech.",
+                    0,
+                ),
+                ("The transcript already uses the name; this is about learning the voice.", curses.A_DIM),
+                ("", 0),
+            ]
+            for text in examples:
+                for wrapped in textwrap.wrap(f'"{text}"', width=max(20, w - 4))[:3]:
+                    lines.append(("  " + wrapped, 0))
+            lines += [
+                ("", 0),
+                (f"Learn this voice as {question['name']}?", curses.A_BOLD),
+                ("y: yes, enroll   n: no, never ask   l: later   q: stop asking", curses.A_DIM),
+            ]
+            rows = [
+                (part, attr)
+                for text, attr in lines
+                for part in (textwrap.wrap(text, width=max(20, w - 1)) or [""])
+            ]
+            for y, (text, attr) in enumerate(rows[: h - 1]):
+                stdscr.addstr(y, 0, text[: w - 1], attr)
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key in (ord("y"), ord("Y"), ord("j"), ord("J")):
+                return "yes"
+            if key in (ord("n"), ord("N")):
+                return "no"
+            if key in (ord("l"), ord("L"), ord("s"), ord("S")):
+                return "later"
+            if key in (ord("q"), ord("Q"), 27):
+                return "quit"
+
+    def enroll_from_question(self, stdscr, rec, question: dict) -> bool:
+        if self.enroll_module is None:
+            from . import enroll as enroll_module
+            self.enroll_module = enroll_module
+        self.draw_progress(stdscr, f"Enrolling {question['name']}...", ["Extracting speaker embeddings..."])
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                self.enroll_module.do_enrollment(rec.transcript_json, [(question["label"], question["name"])])
+        except (SystemExit, self.enroll_module.EnrollmentError) as exc:
+            self.append_log(buffer.getvalue().strip())
+            self.set_message(f"Enrollment failed: {exc}")
+            return False
+        self.append_log(buffer.getvalue().strip())
+        self.set_message(f"Enrolled {question['name']} from {rec.timestamp}.")
+        return True
 
     def customer_link_flow(self, stdscr, rec: audio_pipeline.MeetingStatus) -> None:
         """Verify a session before it is processed: language, and customer.

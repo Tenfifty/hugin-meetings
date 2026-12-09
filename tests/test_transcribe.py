@@ -72,3 +72,29 @@ def test_subtitle_markup_goes_and_is_cleaned_out_of_speech():
         " Smith &, ConMed och Arthrex.",
     ]
     assert [s["start"] for s in kept] == [3.0, 4.0, 5.0, 6.0, 7.0]
+
+
+def test_voiceless_mic_segments_are_dropped(tmp_path, capsys):
+    import numpy as np
+    import soundfile as sf
+
+    from hugin_meetings import transcribe
+
+    sr = 16000
+    rng = np.random.default_rng(0)
+    audio = rng.normal(0, 0.003, sr * 20).astype(np.float32)  # noise floor, about -50 dB
+    audio[5 * sr : 6 * sr] += 0.1 * np.sin(np.arange(sr) * 2 * np.pi * 200 / sr)  # a voice at 5-6 s
+    path = tmp_path / "mic.wav"
+    sf.write(path, audio, sr)
+    seg = lambda a, b, text, ch="mic": {"start": a, "end": b, "text": text, "speaker": "x", "channel": ch}
+    entries = [
+        seg(1.0, 2.0, "Tack."),                       # stock word on noise: dropped
+        seg(5.2, 5.6, "Ja."),                         # short, but voiced: kept
+        seg(8.0, 9.0, "Det här var riktigt tal."),    # long text on noise: kept
+        seg(10.0, 14.0, ""),                          # empty: dropped
+        seg(12.0, 13.0, "Tack.", ch="sys"),           # the sys channel is never touched
+    ]
+    kept = transcribe.drop_voiceless_mic_segments(entries, path)
+    assert [e["text"] for e in kept] == ["Ja.", "Det här var riktigt tal.", "Tack."]
+    out = capsys.readouterr().out
+    assert "Dropped 2 mic segment(s)" in out and "'Tack.'" in out

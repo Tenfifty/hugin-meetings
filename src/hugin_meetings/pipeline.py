@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 from urllib.parse import unquote
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -155,6 +155,8 @@ class MeetingStatus:
     # being written ("recording") or were left behind ("interrupted").
     in_progress_parts: tuple[Path, ...] = ()
     recording_state: str = ""
+    # Unanswered enrollment questions from the meeting tab (tabnames.py).
+    enroll_questions: list[dict] = field(default_factory=list)
 
     @property
     def has_transcript(self) -> bool:
@@ -314,6 +316,11 @@ def transcript_md_path(ts: str) -> Path:
 
 def summary_md_path(ts: str) -> Path:
     return SUMMARY_DIR / year_subdir(ts) / f"summary-{ts}.md"
+
+
+def tabnames_path(ts: str) -> Path:
+    """What the meeting tab named, and the enrollment questions (``tabnames.py``)."""
+    return TRANSCRIPT_JSON_DIR / year_subdir(ts) / f"tabnames-{ts}.json"
 
 
 def context_path(ts: str) -> Path:
@@ -480,6 +487,7 @@ def meeting_artifact_paths(rec: MeetingStatus) -> list[Path]:
 
     add(transcript_json_path(rec.timestamp))
     add(context_path(rec.timestamp))
+    add(tabnames_path(rec.timestamp))
     add(transcript_md_path(rec.timestamp))
     add(summary_md_path(rec.timestamp))
     for path in sorted(MARKS_DIR.rglob(f"mark-{rec.timestamp}-*.json")):
@@ -653,6 +661,18 @@ def list_customer_notes() -> list[CustomerNote]:
     return notes
 
 
+def load_enroll_questions(ts: str) -> list[dict]:
+    from .tabnames import pending_questions
+
+    path = tabnames_path(ts)
+    if not path.exists():
+        return []
+    try:
+        return pending_questions(ts, json.loads(path.read_text()))
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def load_anonymous_speakers(path: Path | None) -> list[str]:
     if not path or not path.exists():
         return []
@@ -712,6 +732,7 @@ def scan_recordings() -> list[MeetingStatus]:
                 context=meeting_context.load_context(ts),
                 in_progress_parts=tuple(in_progress.get(ts, ())),
                 recording_state=recording_state(ts, in_progress.get(ts, [])),
+                enroll_questions=load_enroll_questions(ts),
             )
         )
     return meetings

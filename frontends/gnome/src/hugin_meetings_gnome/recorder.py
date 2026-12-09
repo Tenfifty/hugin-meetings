@@ -19,6 +19,7 @@ from hugin_meetings import audio_routes
 from hugin_meetings import pipeline as audio_pipeline
 from hugin_meetings import recording
 from hugin_meetings import schedule as meeting_schedule
+from hugin_meetings import tabs
 from hugin_meetings.cli_utils import resolve_sibling_bin
 from hugin_meetings.config import load_config
 
@@ -43,6 +44,7 @@ SEGMENT_MINUTES = recording.DEFAULT_SEGMENT_MINUTES
 PENDING_REFRESH_SECONDS = 10
 REMINDER_CHECK_SECONDS = 30
 DEVICE_CHECK_SECONDS = 2
+TAB_CHECK_SECONDS = 2
 JOURNAL_SETTLE_MS = 1000
 LOG_PATH = recording.DEFAULT_RECORDER_LOG_PATH
 TERMINAL_CANDIDATES = [
@@ -85,6 +87,8 @@ class AudioRecorder:
         self.journal_reload_timer = None
         self.segment_timer = None
         self.live_process = None
+        # Meeting tabs logged by the Chrome extension (hugin_meetings.tabs).
+        self.tab_watch = tabs.TabWatch()
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             "hugin-recorder",
@@ -98,6 +102,7 @@ class AudioRecorder:
         GLib.timeout_add_seconds(1, self._update_status)
         GLib.timeout_add_seconds(REMINDER_CHECK_SECONDS, self._check_reminders)
         GLib.timeout_add_seconds(DEVICE_CHECK_SECONDS, self._check_audio_device_changes)
+        GLib.timeout_add_seconds(TAB_CHECK_SECONDS, self._check_tabs)
 
     @property
     def is_recording(self):
@@ -423,8 +428,59 @@ class AudioRecorder:
             )
             self._start_recording(live=live)
 
+    def _notify(self, summary, body=""):
+        try:
+            subprocess.Popen(
+                ["notify-send", "--app-name=Hugin", "--icon=audio-input-microphone", summary, body],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            logging.exception("Could not show a notification: %s", summary)
+
+    def _check_tabs(self):
+        """Follow the meeting tabs the Chrome extension logs (``tabs.TabWatch``).
+
+        A tab starts a recording, or joins the one going; its meeting ending
+        stops it. While a followed tab is live no stop prompt is shown.
+        """
+        try:
+            now = time.time()
+            links = tabs.read_links()
+            for action in self.tab_watch.step(links, now, recording=self.is_recording):
+                self._on_tab_action(action)
+            for link in tabs.expired_links(links, now, self.tab_watch.followed):
+                tabs.remove_link(link.tab)
+        except Exception:
+            logging.exception("Failed during meeting-tab check")
+        return True
+
+    def _on_tab_action(self, action):
+        link = action.link
+        title = link.title or link.tab
+        logging.info("Meeting tab %s: %s (%s)", link.tab, action.kind, link.reason or link.status)
+        if action.kind == "start":
+            self._start_recording()
+            self._notify("Recording the meeting", title)
+        elif action.kind == "link":
+            self._notify("Following the meeting tab", title)
+        elif action.kind == "stop":
+            self._stop_recording()
+            self._notify("Meeting over, recording stopped", f"{title} ({link.reason})")
+        elif action.kind == "lost" and self.is_recording:
+            self._notify(
+                "Lost the meeting tab",
+                f"{title}: no word from the extension. Still recording; stop it by hand.",
+            )
+
     def _check_stop_reminders(self, now):
         self._maybe_associate_current_recording(now)
+        # A followed meeting tab says when the meeting ends; asking would only
+        # interrupt the meeting.
+        if self.tab_watch.holds_recording():
+            return
         prompt = meeting_schedule.stop_reminder_candidate(
             self.meeting_index,
             self.reminder_state,

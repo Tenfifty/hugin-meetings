@@ -145,11 +145,18 @@ A frontend's job is narrow: **record, and show state**. It does not run the
 pipeline — it hands off to the TUI, which drives transcription/summarization.
 `frontends/gnome/` is the reference implementation of exactly this surface.
 
-`frontends/chrome/` is not a recorder: a prototype extension (black bird icon) that
-logs a Meet or Teams tab, DOM snapshots, mutations, participants and shared-screen
-frames, through a native-messaging host into `~/out/hugin-tab/`. It does not talk
-to the recorder yet; that coupling (end of meeting, attendees, speaker timeline)
-waits until real meetings show which signals hold. See its README.
+`frontends/chrome/` is not a recorder: an extension (black bird icon) that logs a
+Meet or Teams tab through a native-messaging host (`hugin_meetings.tabhost`). It
+talks to the recorder through files only (`hugin_meetings.tabs`): a link file per
+tab session with a heartbeat and `status` active/ended, which the tray follows with
+`tabs.TabWatch` (start or join a recording, no stop prompts while a tab is live,
+stop when it ends). Its timeline is archived under `archive_dir("hugin-meetings")/tab/`
+and read by the pipeline: the Meet code picks the calendar event
+(`calendar_match.event_meet_code`), the roster joins the invitation in the speaker
+allowlist, and `tabnames` names the remaining sys-channel speakers from the
+meters, one to one with margins, writing `tabnames-<session>.json` whose
+enrollment questions the TUI asks on start. Debug output (DOM, mutations, shared
+screens) still goes to `~/out/hugin-tab/`. See its README.
 
 1. Record via `hugin_meetings.recording` — `RecordingSession(audio_dir=cfg.raw_audio_dir, recording_dir=cfg.recording_dir)`
    with `start()` / `stop()` / `rotate()`. It builds the `ffmpeg` command,
