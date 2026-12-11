@@ -119,6 +119,8 @@ def test_teams_name_suffixes_are_not_part_of_the_name():
     assert tabs.clean_name("Dora Halaszi (Guest)") == "Dora Halaszi"
     assert tabs.clean_name("Ada Lovelace (Extern)") == "Ada Lovelace"
     assert tabs.clean_name("Bob (Robert) Smith") == "Bob (Robert) Smith"
+    assert tabs.clean_name("Casper Winsnes (Presentation)") == ""
+    assert tabs.clean_name("Fireflies.ai Notetaker Anders") == ""
 
 
 def write_timeline(path, records):

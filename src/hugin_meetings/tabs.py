@@ -103,8 +103,21 @@ def conference_code(tab: str) -> str | None:
     return teams.group(1) if teams else None
 
 
+# Tiles that are no person: a shared screen gets its own participant tile
+# named after the presenter, and note-taking bots join as participants
+# (both on 2026-12-11).
+NOT_A_PERSON_RE = re.compile(
+    r"\((Presentation|Presenting|Presenterar|Presentationen?)\)$|\bnote-?taker\b",
+    re.IGNORECASE,
+)
+
+
 def clean_name(name: str) -> str:
-    return NAME_SUFFIX_RE.sub("", name.strip())
+    """The person's name, or "" for a tile that is no person."""
+    name = name.strip()
+    if NOT_A_PERSON_RE.search(name):
+        return ""
+    return NAME_SUFFIX_RE.sub("", name)
 
 
 # --- links ----------------------------------------------------------------
