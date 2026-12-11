@@ -209,3 +209,20 @@ def test_a_new_transcription_keeps_davids_answers(monkeypatch):
     monkeypatch.setattr(tabnames, "load_report", lambda s: {"answers": {"sys:Fredrik Bergroth": "enrolled"}})
     _, report = tabnames.name_session("20261209-110545", [])
     assert report["answers"] == {"sys:Fredrik Bergroth": "enrolled"}
+
+
+def test_a_rerun_takes_back_its_own_names(monkeypatch):
+    # 2026-12-11: a room's main voice was named from the tab, and the rerun
+    # under the coverage rule kept the name as if a voice profile had given it.
+    room_x, room_y = turns(30, share=0.3), turns(31, share=0.06)
+    entries, clocks, tls = build({"Room Owner": sorted(room_x + room_y)}, {"SPEAKER_0": room_x, "SPEAKER_1": room_y})
+    monkeypatch.setattr(tabnames, "part_clocks", lambda s: clocks)
+    monkeypatch.setattr(tabnames, "session_timelines", lambda s, c=None: tls)
+    monkeypatch.setattr(tabnames, "always_candidate_names", lambda: set())
+    old = tabnames.apply_names(entries, {"SPEAKER_0": "Room Owner"})
+    monkeypatch.setattr(tabnames, "load_report", lambda s: {"names": {"SPEAKER_0": "Room Owner"}})
+    for named in (old, [{k: v for k, v in e.items() if k != "tab_label"} for e in old]):
+        again, report = tabnames.name_session("20261209-110545", named)
+        assert report["shared"] == ["Room Owner"]
+        assert {e["speaker"] for e in again} == {"SPEAKER_0", "SPEAKER_1"}
+        assert not any("speaker_from" in e for e in again)

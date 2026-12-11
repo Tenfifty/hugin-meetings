@@ -356,7 +356,24 @@ def apply_names(entries: list[dict], names: dict[str, str]) -> list[dict]:
     out = []
     for e in entries:
         if e.get("channel") == "sys" and e.get("speaker") in names:
-            e = {**e, "speaker": names[e["speaker"]], "speaker_from": "tab"}
+            e = {**e, "speaker": names[e["speaker"]], "speaker_from": "tab", "tab_label": e["speaker"]}
+        out.append(e)
+    return out
+
+
+def undo_names(entries: list[dict], previous: dict[str, str]) -> list[dict]:
+    """The labels as diarization left them, before an earlier naming from
+    the tab: a rerun would otherwise take its own names for voices'. Older
+    transcripts lack ``tab_label``; the previous report's names are one to
+    one, so its label is found from the name."""
+    label_of = {name: label for label, name in previous.items()}
+    out = []
+    for e in entries:
+        if e.get("speaker_from") == "tab":
+            label = e.get("tab_label") or label_of.get(e.get("speaker"))
+            if label:
+                e = {k: v for k, v in e.items() if k not in ("speaker_from", "tab_label")}
+                e["speaker"] = label
         out.append(e)
     return out
 
@@ -411,11 +428,13 @@ def name_session(session_id: str, entries: list[dict]) -> tuple[list[dict], dict
     timelines = session_timelines(session_id, clocks)
     if not timelines:
         return entries, None
+    previous = load_report(session_id) or {}
+    entries = undo_names(entries, previous.get("names") or {})
     report = match(entries, clocks, timelines, exclude_names=always_candidate_names())
     report["timelines"] = [t.tab for t in timelines]
     # David's answers outlive a new transcription: a yes was enrolled
     # already, and a no means never ask again.
-    report["answers"] = dict((load_report(session_id) or {}).get("answers") or {})
+    report["answers"] = dict(previous.get("answers") or {})
     return apply_names(entries, report["names"]), report
 
 
