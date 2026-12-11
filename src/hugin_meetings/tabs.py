@@ -49,7 +49,7 @@ LINK_MAX_AGE_SECONDS = 3600
 # Records that only serve writing extractors: kept in the debug dir, not in
 # the archived timeline.
 DEBUG_ONLY_TYPES = frozenset({
-    "attr", "text", "children", "mutation_summary", "dom", "shot_sample", "state_videos",
+    "attr", "text", "children", "mutation_summary", "dom", "shot_sample", "state_videos", "pip",
 })
 
 

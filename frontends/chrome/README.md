@@ -74,15 +74,23 @@ One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
     of it changes; `panel: false` means the list was closed, so someone
     missing is not someone who left
   - `visibility`: the tab shown or hidden
+  - `pip` (a probe): Meet's floating window, a Document Picture-in-Picture
+    window, when what it holds changes: whether the API is there, whether a
+    window is open, its tiles with names and meter counts, its videos. Its
+    tile meters come as `meter` with `src: pip` (`pip_other` for a tile's
+    second meter element), which naming does not use yet
   - `attr` / `text` / `children`: DOM mutations, in full inside participant
     tiles and list items, as counts per second elsewhere (`mutation_summary`)
   - `state_participants` / `state_presenting` / `state_ended` /
     `state_videos`: a first guess at structure, logged when it changes
   - `shot_sample`: each 2 s sample of the shared screen with its block-change
     fractions and the verdict (`save`, `unchanged`, `moving`, `too_soon`,
-    `rate_capped`)
-- `dom/<t>.html.gz`: the whole DOM every 10 s, when it changed
-- `shots/<t>.jpg`: the shared screen when it has changed and settled
+    `rate_capped`, `save_moving`)
+- `dom/<t>.html.gz`: the whole DOM every 10 s, when it changed; the floating
+  window's beside it, with `pip: true` on its `dom` record
+- `shots/<t>.jpg`: the shared screen when it has changed and settled, or
+  once a minute while it keeps moving (a video; `moving: true` on the `shot`
+  record)
 - `../host-errors.log`: host failures across sessions
 
 ## Layout

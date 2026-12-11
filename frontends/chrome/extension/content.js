@@ -10,6 +10,8 @@
 //   - roster: participants with name and microphone state, when it changes;
 //     panel=false says the list was closed, so a missing name is not a leave
 //   - visibility: the tab shown or hidden
+//   - pip: Meet's floating window, whether it is reachable and what it holds
+//     (a probe, see readPip)
 // Teams (seen 2026-12-09, the guest web client) has no People-panel meters:
 // each remote tile, div[data-tid="video-item-container-<Name>"], holds a
 // voice-level-stream-outline whose class gains vdi-frame-occlusion while the
@@ -48,6 +50,10 @@
   const CHANGED_FRACTION = 0.05;
   const STABLE_FRACTION = 0.02;
   const MIN_SHOT_INTERVAL_MS = 10_000;
+  // A share that keeps moving (a video) never settles, so it gets a frame
+  // every MOVING_SHOT_EVERY_MS instead (2026-12-11: 15 minutes of a video
+  // demo gave 4 frames, all from its pauses).
+  const MOVING_SHOT_EVERY_MS = 60_000;
   const MAX_SHOTS_PER_WINDOW = 30;
   const SHOT_WINDOW_MS = 10 * 60_000;
   const TEXT_CAP = 300;
@@ -71,6 +77,7 @@
   // Of a tile's two meter elements, the one built like the panel's.
   const TILE_METER_CLASS = "IisKdb";
   const ROSTER_EVERY_MS = 1_000;
+  const PIP_EVERY_MS = 1_000;
   // Microphone state from the buttons on a People-panel row (English UI).
   const MUTED_RE = /can't unmute|microphone is off/i;
   const UNMUTED_RE = /^Mute .+'s microphone$/;
@@ -110,6 +117,11 @@
   let meterLevels = {};
   let lastRoster = null;
   let lastDomKey = null;
+  let movingSince = null;
+  let pipDoc = null;
+  let pipObserver = null;
+  let lastPip = null;
+  let lastPipDomKey = null;
 
   const now = () => Date.now();
   const frame = window === window.top ? {} : { frame: location.href.slice(0, 300) };
@@ -220,6 +232,86 @@
     push("meter", { pid: name, src: "tile", on });
   }
 
+  // Meet's floating window. While its tab is hidden Meet moves the tiles
+  // into a window of its own (2026-12-11: the tab hidden 60 % of a meeting,
+  // its meters and a whole share lost), presumably a Document
+  // Picture-in-Picture window. A probe for now: `pip` says whether that
+  // window can be reached from here and what it holds, its DOM is dumped
+  // beside the page's, and its tile meters are logged as src "pip" (and
+  // "pip_other" for a tile's second meter element), which naming ignores
+  // until a meeting shows they are live.
+  function onPipMutations(records) {
+    for (const r of records) if (r.attributeName === "class") onPipMeter(r.target);
+  }
+
+  function onPipMeter(el) {
+    if (el.getAttribute("jsname") !== METER_JSNAME) return;
+    const cls = el.getAttribute("class");
+    const level = meterLevel(cls);
+    const row = el.closest("[data-participant-id]");
+    if (!level || !row) return;
+    const src = (cls || "").split(/\s+/).includes(TILE_METER_CLASS) ? "pip" : "pip_other";
+    const pid = row.getAttribute("data-participant-id");
+    const key = `${src} ${pid}`;
+    if (meterLevels[key] === level) return;
+    meterLevels[key] = level;
+    push("meter", { pid, src, level, on: level !== SILENT });
+  }
+
+  function watchPip(doc) {
+    pipObserver?.disconnect();
+    pipObserver = null;
+    lastPipDomKey = null;
+    pipDoc = doc;
+    if (!doc) return;
+    pipObserver = new MutationObserver(onPipMutations);
+    pipObserver.observe(doc, { subtree: true, attributes: true, attributeFilter: ["class"] });
+    for (const el of doc.querySelectorAll(`[jsname="${METER_JSNAME}"]`)) onPipMeter(el);
+  }
+
+  function readPip() {
+    const api = "documentPictureInPicture" in window;
+    let win = null, doc = null, error = null;
+    try {
+      win = api ? window.documentPictureInPicture.window : null;
+      doc = win ? win.document : null;
+    } catch (e) {
+      error = String(e);
+    }
+    if (doc !== pipDoc) watchPip(doc);
+    const pip = { api, open: !!win, error };
+    if (!doc) return pip;
+    const tiles = {};
+    for (const el of doc.querySelectorAll("[data-participant-id]")) {
+      const pid = el.getAttribute("data-participant-id");
+      const t = tiles[pid] || (tiles[pid] = { names: [], meters: 0 });
+      const label = el.getAttribute("aria-label");
+      if (label && !t.names.includes(label)) t.names.push(label);
+      const span = [...el.querySelectorAll("span.notranslate")].find((x) => x.textContent.trim());
+      if (span && !t.names.includes(span.textContent.trim())) t.names.push(span.textContent.trim());
+    }
+    for (const el of doc.querySelectorAll(`[jsname="${METER_JSNAME}"]`)) {
+      const pid = el.closest("[data-participant-id]")?.getAttribute("data-participant-id");
+      if (pid && tiles[pid]) tiles[pid].meters++;
+    }
+    pip.tiles = tiles;
+    pip.videos = [...doc.querySelectorAll("video")].map((v) => {
+      const r = v.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height), vw: v.videoWidth, vh: v.videoHeight };
+    });
+    pip.size = { w: win.innerWidth, h: win.innerHeight };
+    pip.text = clip((doc.body?.innerText || "").trim());
+    return pip;
+  }
+
+  function pollPip() {
+    const pip = readPip();
+    const json = JSON.stringify(pip);
+    if (json === lastPip) return;
+    lastPip = json;
+    push("pip", pip);
+  }
+
   // Noise that says nothing about the meeting: the call timer and <head>.
   function noise(r) {
     if (r.type === "characterData" && CLOCK_RE.test(r.target.data.trim())) return "clock";
@@ -273,9 +365,16 @@
   function dumpDom() {
     const html = document.documentElement.outerHTML;
     const key = html.replace(CLOCK_IN_HTML_RE, "><");
-    if (key === lastDomKey) return;
-    lastDomKey = key;
-    sendRecord({ type: "dom", t: now(), ...frame, url: location.href, html });
+    if (key !== lastDomKey) {
+      lastDomKey = key;
+      sendRecord({ type: "dom", t: now(), ...frame, url: location.href, html });
+    }
+    if (!pipDoc) return;
+    const pipHtml = pipDoc.documentElement.outerHTML;
+    const pipKey = pipHtml.replace(CLOCK_IN_HTML_RE, "><");
+    if (pipKey === lastPipDomKey) return;
+    lastPipDomKey = pipKey;
+    sendRecord({ type: "dom", t: now(), ...frame, pip: true, url: location.href, html: pipHtml });
   }
 
   function readState() {
@@ -451,6 +550,7 @@
       // frame (2026-12-11: 7 shots of one unchanged share, 5 after a switch
       // back to the tab). A new share is compared with it like any frame.
       prevThumb = null;
+      movingSince = null;
       return;
     }
     const t = now();
@@ -465,9 +565,13 @@
     else if (vsPrev > STABLE_FRACTION) verdict = "moving";
     else if (t - last < MIN_SHOT_INTERVAL_MS) verdict = "too_soon";
     else if (shotTimes.length >= MAX_SHOTS_PER_WINDOW) verdict = "rate_capped";
+    if (verdict !== "moving") movingSince = null;
+    else if (movingSince === null) movingSince = t;
+    else if (t - movingSince >= MOVING_SHOT_EVERY_MS && t - last >= MOVING_SHOT_EVERY_MS
+      && shotTimes.length < MAX_SHOTS_PER_WINDOW) verdict = "save_moving";
     const round = (x) => Math.round(x * 1000) / 1000;
     push("shot_sample", { vs_saved: round(vsSaved), vs_prev: round(vsPrev), verdict });
-    if (verdict !== "save") return;
+    if (verdict !== "save" && verdict !== "save_moving") return;
     savedThumb = thumb;
     shotTimes.push(t);
     const c = new OffscreenCanvas(video.videoWidth, video.videoHeight);
@@ -477,7 +581,8 @@
     let bin = "";
     for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     sendRecord({ type: "shot", t, w: video.videoWidth, h: video.videoHeight,
-      vs_saved: round(vsSaved), presenting: presenterOf(video), jpeg_b64: btoa(bin) });
+      vs_saved: round(vsSaved), moving: verdict === "save_moving", presenting: presenterOf(video),
+      jpeg_b64: btoa(bin) });
   }
 
   function guarded(name, fn) {
@@ -496,7 +601,10 @@
     lastDomKey = null;
     lastState = {};
     savedThumb = prevThumb = null;
+    movingSince = null;
     shotTimes = [];
+    lastPip = null;
+    watchPip(null);
     meterLevels = {};
     lastRoster = null;
     push(resumed ? "content_resumed" : "content_started", {
@@ -513,8 +621,10 @@
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
     guarded("roster", pollRoster)();
+    guarded("pip", pollPip)();
     timers.push(
       setInterval(guarded("roster", pollRoster), ROSTER_EVERY_MS),
+      setInterval(guarded("pip", pollPip), PIP_EVERY_MS),
       setInterval(guarded("dom", dumpDom), DOM_EVERY_MS),
       setInterval(guarded("state", pollState), STATE_EVERY_MS),
       setInterval(guarded("shot", maybeShot), SHOT_SAMPLE_MS),
@@ -529,6 +639,7 @@
     if (!session) return [];
     observer?.disconnect();
     observer = null;
+    watchPip(null);
     document.removeEventListener("visibilitychange", onVisibility);
     timers.forEach(clearInterval);
     timers = [];
