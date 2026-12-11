@@ -81,13 +81,64 @@ def test_label_without_a_clear_meter_stays_anonymous():
 
 
 def test_two_labels_for_one_participant_name_only_the_better():
-    # Diarization split one person into a long and a short label: one-to-one
-    # keeps the name on the better match only.
+    # Diarization split one person into a long and a short label, the short
+    # one too brief to say anything on its own: one-to-one keeps the name on
+    # the better match only.
+    a = turns(9)
+    long, short = a[:-2], a[-2:]
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": long, "SPEAKER_1": short})
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {"SPEAKER_0": "Ada Lovelace"}
+
+
+def test_a_split_voice_with_much_speech_in_each_half_counts_as_shared():
+    # The known cost of judging rooms by coverage: two long halves of one
+    # voice look like two people at one microphone, and neither is named.
     a = turns(9)
     long, short = a[: len(a) * 3 // 4], a[len(a) * 3 // 4 :]
     entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": long, "SPEAKER_1": short})
     report = tabnames.match(entries, clocks, tls)
+    assert report["shared"] == ["Ada Lovelace"]
+    assert report["names"] == {}
+
+
+def test_a_room_with_one_main_voice_is_shared_although_the_others_score_low():
+    # 2026-12-11: one voice explained half of the room's meter, two others a
+    # fifth and a twentieth, at F1 0.27 and 0.10; each lay over 90 % inside it.
+    main, second, third, solo = turns(20, share=0.3), turns(21, share=0.06), turns(22, share=0.03), turns(23)
+    entries, clocks, tls = build(
+        {"Room Owner": sorted(main + second + third), "Solo Person": solo},
+        {"SPEAKER_0": main, "SPEAKER_1": second, "SPEAKER_2": third, "SPEAKER_3": solo},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    assert report["labels"]["SPEAKER_2"]["f1"] < 0.4
+    assert report["shared"] == ["Room Owner"]
+    assert report["names"] == {"SPEAKER_3": "Solo Person"}
+    assert [q["name"] for q in report["questions"]] == ["Solo Person"]
+
+
+def test_a_rejoin_is_one_person():
+    a = turns(24)
+    entries, clocks, tls = build({"Ada Lovelace": a, "Bob Kahn": turns(25)}, {"SPEAKER_0": a})
+    changes = tls[0].participants["p/0"].meters["list"]
+    half = len(changes) // 2 // 2 * 2
+    tls[0].participants["p/0"].meters["list"] = changes[:half]
+    tls[0].participants["p/9"] = tabs.Participant("p/9", ["Ada Lovelace"], {"list": changes[half:]})
+    report = tabnames.match(entries, clocks, tls)
     assert report["names"] == {"SPEAKER_0": "Ada Lovelace"}
+    assert report["labels"]["SPEAKER_0"]["f1"] > 0.8
+
+
+def test_teams_tiles_count_while_the_tab_is_hidden():
+    a = turns(26)
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": a})
+    p = tls[0].participants["p/0"]
+    p.meters = {"tile": p.meters["list"]}
+    # Hidden from before the first word to the end.
+    tls[0].visible = [(EPOCH - 60, False)]
+    assert tabnames.match(entries, clocks, tls)["names"] == {}
+    tls[0].tab = "20261211-100229-teams-39789686080795"
+    assert tabnames.match(entries, clocks, tls)["names"] == {"SPEAKER_0": "Ada Lovelace"}
 
 
 def test_voice_names_are_kept_and_disagreement_reported():

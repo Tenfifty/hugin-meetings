@@ -51,6 +51,15 @@ MAX_ON_FRACTION = 0.8
 MIN_F1 = 0.4
 MIN_MARGIN = 0.15
 SHARED_MIN_SPEECH_SECONDS = 60.0
+# A shared microphone also shows as voices that each lie almost wholly inside
+# one meter, however little of its time each explains: on 2026-12-11 three
+# voices behind Björn Pettersson's microphone lay 97, 99 and 91 % inside it,
+# at F1 0.65, 0.27 and 0.10. Coverage counts only speech while the meter was
+# observable. It cannot tell a room from one voice that diarization split in
+# two; that case loses its name, the safer mistake than naming a room.
+SHARED_MIN_COVERAGE = 0.8
+SHARED_COVERAGE_MARGIN = 0.3
+SHARED_MIN_KNOWN_SECONDS = 30.0
 # Enrollment questions: a clearer match, and enough speech to learn from.
 ENROLL_MIN_F1 = 0.6
 ENROLL_MIN_MARGIN = 0.3
@@ -175,6 +184,10 @@ def source_mask(changes: list[tuple[float, bool]], grid: np.ndarray, end: float)
     return on, known
 
 
+def is_teams(timeline: tabs.TabTimeline) -> bool:
+    return "-teams" in timeline.tab
+
+
 def meter_mask(
     participant: tabs.Participant, timeline: tabs.TabTimeline, grid: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -182,13 +195,24 @@ def meter_mask(
 
     The People panel's meter while the panel is open (it scored 0.66-0.80
     on 2026-12-09, the tiles as low as 0.18); the tile's where the panel
-    tells nothing and the tab is shown.
+    tells nothing. Meet moves its tiles to a floating window while the tab
+    is hidden, so they count only while it is shown; Teams keeps updating
+    them (2026-12-11: 98-100 % of the voices behind a meter while hidden).
     """
     on_l, known_l = source_mask(participant.meters.get("list", []), grid, timeline.end)
     known_l &= step_mask(timeline.panel, grid, True)
     on_t, known_t = source_mask(participant.meters.get("tile", []), grid, timeline.end)
-    known_t &= step_mask(timeline.visible, grid, True) & ~known_l
+    if not is_teams(timeline):
+        known_t &= step_mask(timeline.visible, grid, True)
+    known_t &= ~known_l
     return (on_l & known_l) | (on_t & known_t), known_l | known_t
+
+
+def coverage(speech: np.ndarray, on: np.ndarray, known: np.ndarray) -> tuple[float, float]:
+    """(fraction of the observable speech inside the meter, observable seconds)."""
+    sp = speech & known
+    n = int(sp.sum())
+    return ((sp & on).sum() / n if n else 0.0), n * STEP
 
 
 def f1(speech: np.ndarray, on: np.ndarray, known: np.ndarray) -> float:
@@ -224,6 +248,9 @@ def match(
     speech = speech_masks(entries, clocks, grid)
     seconds = {label: float(mask.sum() * STEP) for label, mask in speech.items()}
 
+    # One person per name and tab: someone who rejoins gets a new id
+    # (Amer Mohammed, 2026-12-11), and two halves of one meter would split
+    # his score and the margin over the next best.
     people: dict[str, tuple[str, np.ndarray, np.ndarray]] = {}
     for timeline in timelines:
         for pid, p in timeline.participants.items():
@@ -232,7 +259,10 @@ def match(
             on, known = meter_mask(p, timeline, grid)
             if not known.any():
                 continue
-            key = f"{timeline.tab}/{pid}"
+            key = f"{timeline.tab}/{p.name}"
+            if key in people:
+                _, on0, known0 = people[key]
+                on, known = on | on0, known | known0
             people[key] = (p.name, on, known)
 
     scores = {
@@ -253,13 +283,28 @@ def match(
         if column:
             best_label_of[key] = max(column, key=lambda kv: kv[1])[0]
 
+    covered_by = {}
+    for label, mask in speech.items():
+        row = []
+        for key, (_, on, known) in people.items():
+            frac, observed = coverage(mask, on, known)
+            if observed >= SHARED_MIN_KNOWN_SECONDS:
+                row.append((frac, key))
+        row.sort(reverse=True)
+        if not row:
+            continue
+        second = row[1][0] if len(row) > 1 else 0.0
+        if row[0][0] >= SHARED_MIN_COVERAGE and row[0][0] - second >= SHARED_COVERAGE_MARGIN:
+            covered_by[label] = row[0][1]
+
     shared = set()
     for key in people:
         heavy = [
             label for label, (k, best, _) in best_of_label.items()
             if k == key and best >= MIN_F1 and seconds[label] >= SHARED_MIN_SPEECH_SECONDS
         ]
-        if len(heavy) >= 2:
+        inside = [label for label, k in covered_by.items() if k == key]
+        if len(heavy) >= 2 or len(inside) >= 2:
             shared.add(key)
 
     labels, names, disagreements, questions = {}, {}, [], []

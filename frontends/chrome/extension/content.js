@@ -79,6 +79,13 @@
 
   // Teams. The tile's data-tid carries the display name after this prefix.
   const TEAMS_TILE_PREFIX = "video-item-container-";
+  // A tile with the camera off has no container, only its stream element
+  // named by data-tid beside an avatar (2026-12-11), in the same menuitem.
+  const TEAMS_TILE_SEL = `[data-tid^="${TEAMS_TILE_PREFIX}"], [role="menuitem"]`;
+  const TEAMS_STREAM_SEL = '[data-stream-type="Video"][data-tid]';
+  // Participants panel rows: data-tid="attendeesInMeeting-<Name>", the mic
+  // state in a data-cid roster-participant-muted/-unmuted icon.
+  const TEAMS_PANEL_PREFIX = "attendeesInMeeting-";
   const TEAMS_OUTLINE_TID = "voice-level-stream-outline";
   const TEAMS_SPEAKING_CLASS = "vdi-frame-occlusion";
   // First path of the microphone icon beside a tile's name: off, on.
@@ -152,7 +159,7 @@
     };
     if (!IS_MEET) {
       d.tid = el.getAttribute("data-tid");
-      d.pid = teamsTileName(el.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+      d.pid = teamsTileName(teamsTile(el));
     }
     return d;
   }
@@ -161,9 +168,16 @@
   // Teams nobody knows yet, so everything is logged in full there.
   const IS_MEET = location.hostname === "meet.google.com";
 
+  function teamsTile(el) {
+    return el?.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`) || el?.closest('[role="menuitem"]') || null;
+  }
+
   function teamsTileName(tile) {
     const tid = tile?.getAttribute("data-tid");
-    return tid && tid.startsWith(TEAMS_TILE_PREFIX) ? tid.slice(TEAMS_TILE_PREFIX.length) : null;
+    if (tid && tid.startsWith(TEAMS_TILE_PREFIX)) return tid.slice(TEAMS_TILE_PREFIX.length);
+    if (!tile || tile.getAttribute("role") !== "menuitem") return null;
+    if (tile.querySelector(`[data-tid^="${TEAMS_TILE_PREFIX}"]`)) return null;
+    return tile.querySelector(TEAMS_STREAM_SEL)?.getAttribute("data-tid") || null;
   }
 
   function interesting(d, attr) {
@@ -197,7 +211,7 @@
   // and from the roster poll (a tile can appear already speaking).
   function onTeamsOutline(el) {
     if (el.getAttribute("data-tid") !== TEAMS_OUTLINE_TID) return;
-    const name = teamsTileName(el.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+    const name = teamsTileName(teamsTile(el));
     if (!name) return;
     const on = el.classList.contains(TEAMS_SPEAKING_CLASS);
     const key = `tile ${name}`;
@@ -320,17 +334,26 @@
 
   function readTeamsRoster() {
     const people = {};
-    for (const tile of document.querySelectorAll(`[data-tid^="${TEAMS_TILE_PREFIX}"]`)) {
+    for (const tile of document.querySelectorAll(TEAMS_TILE_SEL)) {
       const name = teamsTileName(tile);
       if (!name || people[name]) continue;
       people[name] = { name, muted: teamsMuted(tile), tile: true };
       for (const outline of tile.querySelectorAll(`[data-tid="${TEAMS_OUTLINE_TID}"]`)) onTeamsOutline(outline);
     }
+    const rows = document.querySelectorAll(`[data-tid^="${TEAMS_PANEL_PREFIX}"]`);
+    for (const row of rows) {
+      const name = row.getAttribute("data-tid").slice(TEAMS_PANEL_PREFIX.length);
+      const mic = row.querySelector('[data-cid^="roster-participant-"]')?.getAttribute("data-cid");
+      const muted = mic === "roster-participant-muted" ? true : mic === "roster-participant-unmuted" ? false : null;
+      const p = people[name] || (people[name] = { name, muted, tile: false });
+      if (muted !== null) p.muted = muted;
+      p.panel = true;
+    }
     const mic = [...document.querySelectorAll("button[aria-label]")]
       .map((b) => b.getAttribute("aria-label")).find((l) => TEAMS_SELF_MIC_RE.test(l)) || null;
     // "Unmute mic" is offered while you are muted.
     const self_muted = mic ? /^(Unmute|Slå på)/.test(mic) : null;
-    return { panel: false, people, self_muted };
+    return { panel: rows.length > 0, people, self_muted };
   }
 
   function pollRoster() {
@@ -362,7 +385,7 @@
   function presenterOf(video) {
     const named = JSON.parse(lastState.presenting || "[]");
     if (named.length || IS_MEET) return named;
-    const tile = teamsTileName(video.closest(`[data-tid^="${TEAMS_TILE_PREFIX}"]`));
+    const tile = teamsTileName(teamsTile(video));
     return tile ? [tile] : [];
   }
 
@@ -423,7 +446,11 @@
   async function maybeShot() {
     const video = presentationVideo();
     if (!video) {
-      savedThumb = prevThumb = null;
+      // Keep the saved frame: the video goes away whenever the tab is hidden
+      // or the layout changes, and coming back to the same screen is no new
+      // frame (2026-12-11: 7 shots of one unchanged share, 5 after a switch
+      // back to the tab). A new share is compared with it like any frame.
+      prevThumb = null;
       return;
     }
     const t = now();
