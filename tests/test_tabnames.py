@@ -1,5 +1,6 @@
 """Naming speakers from the meeting tab's meters, on a synthetic meeting with a known answer."""
 
+import json
 import random
 
 from hugin_meetings import tabnames, tabs
@@ -115,6 +116,52 @@ def test_a_room_with_one_main_voice_is_shared_although_the_others_score_low():
     assert report["shared"] == ["Room Owner"]
     assert report["names"] == {"SPEAKER_3": "Solo Person"}
     assert [q["name"] for q in report["questions"]] == ["Solo Person"]
+
+
+def test_a_noisy_meter_names_the_one_voice_inside_it():
+    # 2026-12-14: Tom's meter lit for others' voices and silence too, six
+    # times his own speech (F1 0.28), but his voice lay 97 % inside it.
+    tom, noise, ada = turns(30, share=0.05), turns(31, share=0.3), turns(32)
+    entries, clocks, tls = build(
+        {"Tom Ivarsson": sorted(tom + noise), "Ada Lovelace": ada},
+        {"SPEAKER_0": tom, "SPEAKER_1": ada},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    row = report["labels"]["SPEAKER_0"]
+    assert row["f1"] < tabnames.MIN_F1
+    assert row["coverage"] > 0.9 and row["named_by"] == "coverage"
+    assert report["names"] == {"SPEAKER_0": "Tom Ivarsson", "SPEAKER_1": "Ada Lovelace"}
+    q = {q["name"]: q for q in report["questions"]}
+    assert q["Tom Ivarsson"]["coverage"] == row["coverage"]
+    assert "coverage" not in q["Ada Lovelace"]
+    json.dumps(report)
+
+
+def test_coverage_leaves_a_meter_that_f1_gave_to_another_label():
+    # Ada's meter misses a third of her speech, so her label is hers by F1
+    # but not inside the meter; a second label lies wholly inside it. The
+    # meter is Ada's already, and coverage does not give it out twice.
+    a, other = turns(9), turns(36, share=0.03)
+    seen = a[: len(a) * 2 // 3]
+    entries, clocks, tls = build({"Ada Lovelace": sorted(seen + other)}, {"SPEAKER_0": a, "SPEAKER_1": other})
+    report = tabnames.match(entries, clocks, tls)
+    assert report["labels"]["SPEAKER_1"]["coverage"] > 0.9
+    assert report["shared"] == []
+    assert report["names"] == {"SPEAKER_0": "Ada Lovelace"}
+
+
+def test_coverage_names_nobody_when_another_meter_also_covers_the_voice():
+    # Two meters that both light for one voice (two tabs, or an echo):
+    # no margin, no name.
+    a, b = turns(33, share=0.05), turns(34, share=0.3)
+    entries, clocks, tls = build(
+        {"Ada Lovelace": sorted(a + b), "Bob Kahn": sorted(a + turns(35, share=0.3))},
+        {"SPEAKER_0": a},
+    )
+    report = tabnames.match(entries, clocks, tls)
+    assert report["labels"]["SPEAKER_0"]["f1"] < tabnames.MIN_F1
+    assert "coverage" not in report["labels"]["SPEAKER_0"]
+    assert report["names"] == {}
 
 
 def test_a_rejoin_is_one_person():

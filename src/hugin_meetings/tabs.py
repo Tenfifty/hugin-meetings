@@ -113,8 +113,12 @@ NOT_A_PERSON_RE = re.compile(
 
 
 def clean_name(name: str) -> str:
-    """The person's name, or "" for a tile that is no person."""
-    name = name.strip()
+    """The person's name, or "" for a tile that is no person.
+
+    Runs of whitespace become one space: Teams showed "Tom  Ivarsson"
+    (2026-12-14), as his calendar entry has it.
+    """
+    name = " ".join(name.split())
     if NOT_A_PERSON_RE.search(name):
         return ""
     return NAME_SUFFIX_RE.sub("", name)

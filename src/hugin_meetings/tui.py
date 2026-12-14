@@ -616,13 +616,21 @@ class AudioTui:
                     0,
                 ),
             ]
-        return [
-            (
+        if "coverage" in question:
+            evidence = (
+                f"In the meeting tab, {question['coverage']:.0%} of {question['from_label']}'s speech "
+                f"fell while {question['name']}'s meter was on, at most "
+                f"{question['second_coverage']:.0%} under any other; "
+                f"{question['speech_seconds'] / 60:.1f} min of speech."
+            )
+        else:
+            evidence = (
                 f"In the meeting tab, {question['name']}'s meter was on when "
                 f"{question['from_label']} spoke: F1 {question['f1']:.2f}, next best "
-                f"{question['second_f1']:.2f}, {question['speech_seconds'] / 60:.1f} min of speech.",
-                0,
-            ),
+                f"{question['second_f1']:.2f}, {question['speech_seconds'] / 60:.1f} min of speech."
+            )
+        return [
+            (evidence, 0),
             ("The transcript already uses the name; this is about learning the voice.", curses.A_DIM),
         ]
 

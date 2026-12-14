@@ -14,7 +14,10 @@ and a voice from the room can land in the wrong turn:
   participant's best;
 - a participant who is the best match of several labels that each speak
   for a minute is a shared computer or a conference room: none of those
-  labels is named from it.
+  labels is named from it;
+- or by coverage, for a meter that is also on when its owner is silent: the
+  label lies almost wholly inside one participant's meter, the only label
+  that does, and no participant matched to another label by F1.
 
 A label the voice already named keeps its name; it still claims its
 participant, and a disagreement between the two is reported. A label named
@@ -60,6 +63,14 @@ SHARED_MIN_SPEECH_SECONDS = 60.0
 SHARED_MIN_COVERAGE = 0.8
 SHARED_COVERAGE_MARGIN = 0.3
 SHARED_MIN_KNOWN_SECONDS = 30.0
+# The same coverage names a lone label inside a meter that F1 cannot: on
+# 2026-12-14 Tom Ivarsson's meter was on 617 s, his own 106 s of speech lay
+# 97 % inside it and no other meter covered more than 21 % of it, but the
+# meter lit for others' voices and silence too (F1 0.28). Over the six
+# meetings logged until then the rule gave 10 names the voice or F1 had
+# given, no other, and Tom.
+# Its enrollment questions need the coverage below and ENROLL_MIN_SPEECH_SECONDS.
+ENROLL_MIN_COVERAGE = 0.9
 # Enrollment questions: a clearer match, and enough speech to learn from.
 ENROLL_MIN_F1 = 0.6
 ENROLL_MIN_MARGIN = 0.3
@@ -283,7 +294,7 @@ def match(
         if column:
             best_label_of[key] = max(column, key=lambda kv: kv[1])[0]
 
-    covered_by = {}
+    covered_by, coverage_of = {}, {}
     for label, mask in speech.items():
         row = []
         for key, (_, on, known) in people.items():
@@ -296,6 +307,7 @@ def match(
         second = row[1][0] if len(row) > 1 else 0.0
         if row[0][0] >= SHARED_MIN_COVERAGE and row[0][0] - second >= SHARED_COVERAGE_MARGIN:
             covered_by[label] = row[0][1]
+            coverage_of[label] = (float(row[0][0]), float(second))
 
     shared = set()
     for key in people:
@@ -307,8 +319,23 @@ def match(
         if len(heavy) >= 2 or len(inside) >= 2:
             shared.add(key)
 
+    def by_f1(label: str) -> bool:
+        key, best, second = best_of_label[label]
+        return (
+            best >= MIN_F1
+            and best - second >= MIN_MARGIN
+            and best_label_of.get(key) == label
+            and key not in shared
+        )
+
+    claimed_by_f1 = {best_of_label[label][0] for label in best_of_label if by_f1(label)}
     labels, names, disagreements, questions = {}, {}, [], []
     for label, (key, best, second) in sorted(best_of_label.items()):
+        how = "f1" if by_f1(label) else None
+        if how is None:
+            cover_key = covered_by.get(label)
+            if cover_key is not None and cover_key not in shared and cover_key not in claimed_by_f1:
+                how, key, best = "coverage", cover_key, scores[label][cover_key]
         name = people[key][0]
         labels[label] = {
             "participant": name,
@@ -316,33 +343,35 @@ def match(
             "second_f1": round(second, 3),
             "speech_seconds": round(seconds[label], 1),
         }
-        confident = (
-            best >= MIN_F1
-            and best - second >= MIN_MARGIN
-            and best_label_of.get(key) == label
-            and key not in shared
-        )
-        labels[label]["named"] = confident
-        if not confident:
+        if covered_by.get(label) == key:
+            labels[label]["coverage"] = round(coverage_of[label][0], 3)
+            labels[label]["second_coverage"] = round(coverage_of[label][1], 3)
+        labels[label]["named"] = how is not None
+        if how is None:
             continue
+        labels[label]["named_by"] = how
         if not is_anonymous(label):
             if label != name:
                 disagreements.append({"voice": label, "tab": name, "f1": round(best, 3)})
             continue
         names[label] = name
-        if (
-            best >= ENROLL_MIN_F1
-            and best - second >= ENROLL_MIN_MARGIN
-            and seconds[label] >= ENROLL_MIN_SPEECH_SECONDS
-        ):
-            questions.append({
+        if seconds[label] < ENROLL_MIN_SPEECH_SECONDS:
+            continue
+        clear_f1 = how == "f1" and best >= ENROLL_MIN_F1 and best - second >= ENROLL_MIN_MARGIN
+        clear_coverage = how == "coverage" and labels[label]["coverage"] >= ENROLL_MIN_COVERAGE
+        if clear_f1 or clear_coverage:
+            question = {
                 "label": f"sys:{name}",
                 "from_label": f"sys:{label}",
                 "name": name,
                 "f1": round(best, 3),
                 "second_f1": round(second, 3),
                 "speech_seconds": round(seconds[label], 1),
-            })
+            }
+            if how == "coverage":
+                question["coverage"] = labels[label]["coverage"]
+                question["second_coverage"] = labels[label]["second_coverage"]
+            questions.append(question)
     return {
         "labels": labels,
         "names": names,
@@ -475,9 +504,10 @@ def describe(report: dict) -> list[str]:
     lines = [f"Tab timelines: {', '.join(report.get('timelines') or []) or '(none)'}"]
     for label, row in report["labels"].items():
         mark = "->" if label in report["names"] else ("ok" if row["named"] else "  ")
+        cover = f", inside {row['coverage']:.0%} (next {row['second_coverage']:.0%})" if "coverage" in row else ""
         lines.append(
             f"  {mark} sys:{label:<22} {row['participant']:<26} F1 {row['f1']:.2f} "
-            f"(next {row['second_f1']:.2f}), {row['speech_seconds']:.0f} s"
+            f"(next {row['second_f1']:.2f}){cover}, {row['speech_seconds']:.0f} s"
         )
     for name in report["shared"]:
         lines.append(f"  shared computer or room, not used for names: {name}")
