@@ -209,6 +209,10 @@ def meter_mask(
     tells nothing. Meet moves its tiles to a floating window while the tab
     is hidden, so they count only while it is shown; Teams keeps updating
     them (2026-12-11: 98-100 % of the voices behind a meter while hidden).
+    While the tab is hidden, the tile's meter in Meet's floating window
+    (src "pip"; 2026-12-15: 461 changes there against 7 in the hidden tab).
+    Before the window's own open and close were logged, it counts as open
+    whenever the tab was hidden: it opened within a second each time.
     """
     on_l, known_l = source_mask(participant.meters.get("list", []), grid, timeline.end)
     known_l &= step_mask(timeline.panel, grid, True)
@@ -216,7 +220,13 @@ def meter_mask(
     if not is_teams(timeline):
         known_t &= step_mask(timeline.visible, grid, True)
     known_t &= ~known_l
-    return (on_l & known_l) | (on_t & known_t), known_l | known_t
+    on_p, known_p = source_mask(participant.meters.get("pip", []), grid, timeline.end)
+    if timeline.pip:
+        known_p &= step_mask(timeline.pip, grid, False)
+    else:
+        known_p &= ~step_mask(timeline.visible, grid, True)
+    known_p &= ~known_l & ~known_t
+    return (on_l & known_l) | (on_t & known_t) | (on_p & known_p), known_l | known_t | known_p
 
 
 def coverage(speech: np.ndarray, on: np.ndarray, known: np.ndarray) -> tuple[float, float]:

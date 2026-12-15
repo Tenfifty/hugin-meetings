@@ -122,6 +122,8 @@ def test_teams_name_suffixes_are_not_part_of_the_name():
     assert tabs.clean_name("Tom  Ivarsson ") == "Tom Ivarsson"
     assert tabs.clean_name("Casper Winsnes (Presentation)") == ""
     assert tabs.clean_name("Fireflies.ai Notetaker Anders") == ""
+    assert tabs.clean_name("Claude (Tenfifty)") == ""
+    assert tabs.clean_name("Claude Monet") == "Claude Monet"
 
 
 def write_timeline(path, records):
@@ -173,3 +175,17 @@ def test_parse_timeline_collects_names_meters_and_end(tmp_path):
     assert tl.ended_at == 5.0
     assert (tl.start, tl.end) == (1.0, 5.0)
     assert tl.conference_code == "abc-defg-hij"
+
+
+def test_parse_timeline_reads_the_floating_window(tmp_path):
+    path = tmp_path / f"{TAB}.jsonl"
+    write_timeline(path, [
+        {"t": 1000, "type": "pip", "api": True, "open": False},
+        {"t": 2000, "type": "pip", "api": True, "open": True,
+         "tiles": {"p/3": {"names": ["Grace Hopper"], "meters": 2}, "p/4": {"names": ["Claude (Tenfifty)"]}}},
+        {"t": 2500, "type": "pip", "api": True, "open": True, "tiles": {"p/3": {"names": ["Grace Hopper"]}}},
+        {"t": 3000, "type": "pip", "api": True, "open": False},
+    ])
+    tl = tabs.parse_timeline(path)
+    assert tl.pip == [(1.0, False), (2.0, True), (3.0, False)]
+    assert tl.roster_names() == ["Grace Hopper"]

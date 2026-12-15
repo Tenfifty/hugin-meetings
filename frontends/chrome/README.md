@@ -74,11 +74,13 @@ One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
     of it changes; `panel: false` means the list was closed, so someone
     missing is not someone who left
   - `visibility`: the tab shown or hidden
-  - `pip` (a probe): Meet's floating window, a Document Picture-in-Picture
-    window, when what it holds changes: whether the API is there, whether a
-    window is open, its tiles with names and meter counts, its videos. Its
-    tile meters come as `meter` with `src: pip` (`pip_other` for a tile's
-    second meter element), which naming does not use yet
+  - `pip`: Meet's floating window, a Document Picture-in-Picture window
+    that holds the meeting while the tab is hidden, when what it holds
+    changes: whether the API is there, whether a window is open, its tiles
+    with names and meter counts, its videos. Its tile meters come as `meter`
+    with `src: pip` (`pip_other` for a tile's second meter element); naming
+    uses them while the tab is hidden. Who presents is read from the window
+    too, and a shared screen in it is sampled for `shots` like the tab's
   - `attr` / `text` / `children`: DOM mutations, in full inside participant
     tiles and list items, as counts per second elsewhere (`mutation_summary`)
   - `state_participants` / `state_presenting` / `state_ended` /

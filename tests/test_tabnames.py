@@ -3,6 +3,8 @@
 import json
 import random
 
+import numpy as np
+
 from hugin_meetings import tabnames, tabs
 from hugin_meetings.tabnames import PartClock
 
@@ -186,6 +188,35 @@ def test_teams_tiles_count_while_the_tab_is_hidden():
     assert tabnames.match(entries, clocks, tls)["names"] == {}
     tls[0].tab = "20261211-100229-teams-39789686080795"
     assert tabnames.match(entries, clocks, tls)["names"] == {"SPEAKER_0": "Ada Lovelace"}
+
+
+def test_meet_counts_the_floating_window_while_the_tab_is_hidden():
+    # The tile's meter while the tab is shown, the floating window's while
+    # it is hidden: each alone sees half the meeting.
+    a = turns(27)
+    entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": a})
+    p = tls[0].participants["p/0"]
+    half = EPOCH + 900
+    changes = p.meters["list"]
+    # The window logs every meter's level as it opens.
+    pip = [(half, False)] + [c for c in changes if c[0] >= half]
+    p.meters = {"tile": [c for c in changes if c[0] < half], "pip": pip}
+    tls[0].visible = [(EPOCH - 60, True), (half, False)]
+    grid = EPOCH + np.arange(0, 1800, tabnames.STEP)
+    shown = (grid > changes[0][0]) & (grid < half)
+    hidden = grid >= half
+    _, known = tabnames.meter_mask(p, tls[0], grid)
+    assert known[shown].all() and known[hidden].all()
+    assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] > 0.8
+    # The window's logged opening wins over the hidden tab.
+    tls[0].pip = [(EPOCH - 60, False), (half + 600, True)]
+    _, known = tabnames.meter_mask(p, tls[0], grid)
+    assert not known[hidden & (grid < half + 600)].any() and known[grid >= half + 600].all()
+    # Without the window's meters the hidden half is unknown.
+    tls[0].pip = []
+    p.meters = {"tile": p.meters["tile"]}
+    _, known = tabnames.meter_mask(p, tls[0], grid)
+    assert known[shown].all() and not known[hidden].any()
 
 
 def test_voice_names_are_kept_and_disagreement_reported():

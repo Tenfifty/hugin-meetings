@@ -49,7 +49,7 @@ LINK_MAX_AGE_SECONDS = 3600
 # Records that only serve writing extractors: kept in the debug dir, not in
 # the archived timeline.
 DEBUG_ONLY_TYPES = frozenset({
-    "attr", "text", "children", "mutation_summary", "dom", "shot_sample", "state_videos", "pip",
+    "attr", "text", "children", "mutation_summary", "dom", "shot_sample", "state_videos",
 })
 
 
@@ -105,9 +105,10 @@ def conference_code(tab: str) -> str | None:
 
 # Tiles that are no person: a shared screen gets its own participant tile
 # named after the presenter, and note-taking bots join as participants
-# (both on 2026-12-11).
+# (both on 2026-12-11), Claude's own meeting assistant as "Claude (Tenfifty)"
+# (2026-12-15).
 NOT_A_PERSON_RE = re.compile(
-    r"\((Presentation|Presenting|Presenterar|Presentationen?)\)$|\bnote-?taker\b",
+    r"\((Presentation|Presenting|Presenterar|Presentationen?)\)$|\bnote-?taker\b|^Claude \([^)]*\)$",
     re.IGNORECASE,
 )
 
@@ -342,9 +343,11 @@ class TabTimeline:
     # (epoch seconds, state) at each change: whether the People panel was
     # open (``roster.panel``), and whether the tab was shown (``visibility``).
     # A closed panel leaves its meters stuck at their last level, and a
-    # hidden tab moves the tiles into Meet's floating window.
+    # hidden tab moves the tiles into Meet's floating window; ``pip`` says
+    # when that window was open (extension 0.1.6 on; empty before).
     panel: list[tuple[float, bool]] = field(default_factory=list)
     visible: list[tuple[float, bool]] = field(default_factory=list)
+    pip: list[tuple[float, bool]] = field(default_factory=list)
 
     @property
     def conference_code(self) -> str | None:
@@ -370,6 +373,7 @@ def parse_timeline(path: Path) -> TabTimeline:
     ended_at = None
     panel: list[tuple[float, bool]] = []
     visible: list[tuple[float, bool]] = []
+    pip: list[tuple[float, bool]] = []
     times = [e["t"] for e in events if isinstance(e.get("t"), (int, float))]
     for e in events:
         kind = e.get("type")
@@ -385,6 +389,17 @@ def parse_timeline(path: Path) -> TabTimeline:
             person(e["pid"]).meters.setdefault(e.get("src") or "list", []).append(
                 (e["t"] / 1000, bool(e.get("on")))
             )
+        elif kind == "pip":
+            is_open = bool(e.get("open"))
+            if not pip or pip[-1][1] != is_open:
+                pip.append((e["t"] / 1000, is_open))
+            # Someone who joins while the tab is hidden is named only here.
+            for pid, tile in (e.get("tiles") or {}).items():
+                p = person(pid)
+                for raw in (tile or {}).get("names") or []:
+                    name = clean_name(raw)
+                    if name and name not in p.names:
+                        p.names.append(name)
         elif kind == "visibility":
             shown = e.get("state") == "visible"
             if not visible or visible[-1][1] != shown:
@@ -399,6 +414,7 @@ def parse_timeline(path: Path) -> TabTimeline:
         ended_at=ended_at,
         panel=panel,
         visible=visible,
+        pip=pip,
     )
 
 

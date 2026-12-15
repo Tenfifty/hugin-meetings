@@ -119,6 +119,7 @@
   let lastDomKey = null;
   let movingSince = null;
   let pipDoc = null;
+  let pipWin = null;
   let pipObserver = null;
   let lastPip = null;
   let lastPipDomKey = null;
@@ -279,6 +280,7 @@
       error = String(e);
     }
     if (doc !== pipDoc) watchPip(doc);
+    pipWin = doc ? win : null;
     const pip = { api, open: !!win, error };
     if (!doc) return pip;
     const tiles = {};
@@ -386,7 +388,9 @@
       if (label && !p.names.includes(label)) p.names.push(label);
       if (el.matches('[data-requested-participant-id]')) p.tile = true;
     }
-    const lines = (document.body?.innerText || "").split("\n").map((l) => l.trim());
+    // While the tab is hidden Meet shows the meeting in its floating window.
+    const text = (document.body?.innerText || "") + "\n" + (pipDoc?.body?.innerText || "");
+    const lines = text.split("\n").map((l) => l.trim());
     const presentingRe = IS_MEET ? PRESENTING_RE : TEAMS_PRESENTING_RE;
     const presenting = [...new Set(lines.map((l) => l.match(presentingRe)?.[1]).filter(Boolean))];
     const endHits = END_TEXTS.filter((t) => lines.includes(t));
@@ -493,21 +497,30 @@
     // a big video is usually a face, which is not worth keeping. On Teams a
     // camera sits in data-stream-type="Video"; a shared screen is assumed to
     // be any other stream type (not yet seen: state_videos logs the types).
+    // While the tab is hidden, Meet's floating window is searched too, big
+    // measured against that window (a guess: no share has been seen there).
     const teams = !IS_MEET;
     if (!teams && (!lastState.presenting || lastState.presenting === "[]")) return null;
-    let best = null;
-    let bestArea = 0;
-    for (const v of document.querySelectorAll("video")) {
-      if (v.readyState < 2 || !v.videoWidth) continue;
-      if (teams) {
-        const stream = v.closest("[data-stream-type]")?.getAttribute("data-stream-type");
-        if (!stream || stream === "Video") continue;
-      }
-      const r = v.getBoundingClientRect();
-      const area = r.width * r.height;
-      if (area > bestArea) { best = v; bestArea = area; }
+    const places = [[document, window.innerWidth * window.innerHeight]];
+    if (pipDoc && pipWin && document.visibilityState === "hidden") {
+      places.push([pipDoc, pipWin.innerWidth * pipWin.innerHeight]);
     }
-    return bestArea > window.innerWidth * window.innerHeight * 0.25 ? best : null;
+    for (const [doc, screen] of places) {
+      let best = null;
+      let bestArea = 0;
+      for (const v of doc.querySelectorAll("video")) {
+        if (v.readyState < 2 || !v.videoWidth) continue;
+        if (teams) {
+          const stream = v.closest("[data-stream-type]")?.getAttribute("data-stream-type");
+          if (!stream || stream === "Video") continue;
+        }
+        const r = v.getBoundingClientRect();
+        const area = r.width * r.height;
+        if (area > bestArea) { best = v; bestArea = area; }
+      }
+      if (bestArea > screen * 0.25) return best;
+    }
+    return null;
   }
 
   function thumbnail(video) {
