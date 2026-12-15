@@ -83,6 +83,8 @@ class AudioRecorder:
         self.reminder_state = self._load_reminder_state()
         self._reset_reminder_state_for_today(persist=False)
         self.prompt_open = False
+        # The dialog of that prompt, so a meeting tab can close it.
+        self.open_prompt = None
         self.journal_monitor = None
         self.journal_reload_timer = None
         self.segment_timer = None
@@ -365,10 +367,12 @@ class AudioRecorder:
 
             expiry = GLib.timeout_add_seconds(timeout_seconds, expire)
         self.prompt_open = True
+        self.open_prompt = dialog
         try:
             response = dialog.run()
         finally:
             self.prompt_open = False
+            self.open_prompt = None
             if expiry:
                 GLib.source_remove(expiry)
             dialog.destroy()
@@ -461,6 +465,8 @@ class AudioRecorder:
         link = action.link
         title = link.title or link.tab
         logging.info("Meeting tab %s: %s (%s)", link.tab, action.kind, link.reason or link.status)
+        if action.kind in ("start", "link"):
+            self._close_prompt_for_tab()
         if action.kind == "start":
             self._start_recording()
             self._notify("Recording the meeting", title)
@@ -474,6 +480,19 @@ class AudioRecorder:
                 "Lost the meeting tab",
                 f"{title}: no word from the extension. Still recording; stop it by hand.",
             )
+
+    def _close_prompt_for_tab(self):
+        """A meeting tab now drives the recording: answer an open prompt No.
+
+        The start prompt would only offer a second recording beside the one
+        the tab starts (an answer of Yes is ignored then anyway), and a stop
+        prompt is not shown while a tab is followed. No still marks the
+        meeting as prompted, so it is not asked again.
+        """
+        if self.open_prompt is None:
+            return
+        logging.info("Closing the open prompt: a meeting tab is recording")
+        self.open_prompt.response(Gtk.ResponseType.NO)
 
     def _check_stop_reminders(self, now):
         self._maybe_associate_current_recording(now)
