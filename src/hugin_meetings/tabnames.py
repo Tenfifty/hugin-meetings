@@ -45,12 +45,15 @@ STEP = 0.1  # s
 # Meet's meter trails the audio by 0.1-0.25 s (2026-12-09, exact starts).
 METER_LAG = 0.15
 MIN_SPEECH_SECONDS = 10.0
-# A meter that hardly changed, or is on most of the time, is stuck: one that
-# stood "on" through a meeting would still score F1 0.5 against a talkative
-# owner. A real one flickers within each turn (Joel, 21 s of speech: 142
-# changes on 2026-12-09) and is off most of the time.
+# A meter that hardly changed tells nothing. One that stays on for a long
+# stretch is stuck: a meter on through a meeting would still score F1 0.5
+# against a talkative owner. That stretch is unknown, not speech. A real one
+# drops within minutes even in a monologue: the longest real run in the logs
+# was 243 s (Mikael Alm, on 87 % of a meeting he led, 2026-12-17), while
+# Signe Vallin's tile stayed on for 3240 s after she left. An on-fraction cap
+# (0.8) dropped Mikael's whole meter and missed a meter stuck halfway.
 MIN_METER_CHANGES = 4
-MAX_ON_FRACTION = 0.8
+MAX_ON_RUN_SECONDS = 600.0
 MIN_F1 = 0.4
 MIN_MARGIN = 0.15
 SHARED_MIN_SPEECH_SECONDS = 60.0
@@ -182,16 +185,17 @@ def step_mask(changes: list[tuple[float, bool]], grid: np.ndarray, default: bool
 
 
 def source_mask(changes: list[tuple[float, bool]], grid: np.ndarray, end: float) -> tuple[np.ndarray, np.ndarray]:
-    """(speaking, known) for one meter, moved back by its lag."""
+    """(speaking, known) for one meter, moved back by its lag; a run on for
+    longer than MAX_ON_RUN_SECONDS is stuck, and unknown."""
     if len(changes) < MIN_METER_CHANGES:
         empty = np.zeros(len(grid), dtype=bool)
         return empty, empty
     shifted = [(t - METER_LAG, on) for t, on in changes]
     known = (grid >= shifted[0][0]) & (grid <= end)
+    for (t, on), (t_next, _) in zip(shifted, shifted[1:] + [(end, False)]):
+        if on and t_next - t > MAX_ON_RUN_SECONDS:
+            known &= ~((grid >= t) & (grid < t_next))
     on = step_mask(shifted, grid, False) & known
-    if on.sum() > MAX_ON_FRACTION * max(1, known.sum()):
-        empty = np.zeros(len(grid), dtype=bool)
-        return empty, empty
     return on, known
 
 

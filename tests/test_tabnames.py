@@ -239,6 +239,21 @@ def test_stuck_meter_and_excluded_names_are_ignored():
     assert tabnames.match(entries, clocks, tls)["names"] == {}
 
 
+def test_a_monologue_is_named_and_a_meter_stuck_after_leaving_counts_until_then():
+    # Mikael Alm led 2026-12-17 10:02 and his meter was on 87 % of it;
+    # Signe Vallin spoke, left after 90 s, and her tile stayed on.
+    talk = [(t, t + 180.0) for t in range(100, 1800, 200)]
+    signe = [(10.0, 20.0), (30.0, 40.0)]
+    entries, clocks, tls = build(
+        {"Alm Mikael": talk, "Vallin Signe": signe},
+        {"SPEAKER_0": talk, "SPEAKER_1": signe},
+    )
+    tls[0].participants["p/1"].meters["list"] += [(EPOCH + 60.0, True)]
+    report = tabnames.match(entries, clocks, tls)
+    assert report["names"] == {"SPEAKER_0": "Alm Mikael", "SPEAKER_1": "Vallin Signe"}
+    assert report["labels"]["SPEAKER_0"]["second_f1"] == 0.0
+
+
 def test_closed_panel_falls_back_to_the_tile():
     a = turns(13)
     entries, clocks, tls = build({"Ada Lovelace": a}, {"SPEAKER_0": a})
@@ -249,8 +264,9 @@ def test_closed_panel_falls_back_to_the_tile():
                 "tile": p.meters["list"]}
     tls[0].panel = [(EPOCH - 60, True), (cut, False)]
     assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] > 0.8
+    # Without the panel's close logged, the long stuck run is unknown anyway.
     tls[0].panel = []
-    assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] < 0.6
+    assert tabnames.match(entries, clocks, tls)["labels"]["SPEAKER_0"]["f1"] > 0.8
 
 
 def test_later_parts_use_their_own_clock():
