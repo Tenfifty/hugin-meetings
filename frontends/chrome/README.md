@@ -89,7 +89,8 @@ One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
     fractions and the verdict (`save`, `unchanged`, `moving`, `too_soon`,
     `rate_capped`, `save_moving`)
 - `dom/<t>.html.gz`: the whole DOM every 10 s, when it changed; the floating
-  window's beside it, with `pip: true` on its `dom` record
+  window's beside it, with `pip: true` on its `dom` record. Meet only: Teams
+  stopped in 0.1.7, after two meetings that needed no fixes
 - `shots/<t>.jpg`: the shared screen when it has changed and settled, or
   once a minute while it keeps moving (a video; `moving: true` on the `shot`
   record)

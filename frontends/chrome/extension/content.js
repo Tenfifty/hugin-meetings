@@ -22,7 +22,8 @@
 //
 // These are what the extractors use. Under them the debug logging stays,
 // for Teams and for whatever Meet changes next:
-//   - the whole DOM every DOM_EVERY_MS (skipped when unchanged)
+//   - the whole DOM every DOM_EVERY_MS (skipped when unchanged), Meet only:
+//     Teams ran two meetings with no fixes (2026-12-17, 12-18) and stopped
 //   - attribute/text/child mutations, in full inside participant tiles and
 //     list items (where the speaking indicator should live), as counts
 //     elsewhere
@@ -365,6 +366,7 @@
 
   // A page that differs only in its clock is not dumped again.
   function dumpDom() {
+    if (!IS_MEET) return;
     const html = document.documentElement.outerHTML;
     const key = html.replace(CLOCK_IN_HTML_RE, "><");
     if (key !== lastDomKey) {
