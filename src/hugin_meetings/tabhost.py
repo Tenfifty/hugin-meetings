@@ -8,8 +8,8 @@ framed replies may ever go to stdout.
 It writes three things (``tabs.py`` describes them):
 
 - the debug log, ``$HUGIN_TAB_OUT/<tab>/`` (default ``~/out/hugin-tab``):
-  ``events.jsonl`` with every record, ``dom/<t>.html.gz`` and
-  ``shots/<t>.jpg``;
+  ``events.jsonl`` with every record and ``shots/<t>.jpg`` (and
+  ``dom/<t>.html.gz`` from an extension older than 0.1.8);
 - the timeline, the same records less the debug-only ones, in
   ``tab_state_dir/<tab>.jsonl``, moved to the archive on ``stop``;
 - the link file for the recorder, ``tab_state_dir/links/<tab>.json``, with a
@@ -95,8 +95,7 @@ class Session:
             raise ValueError(f"bad session id: {tab!r}")
         self.id = tab
         self.dir = debug_root / tab
-        (self.dir / "dom").mkdir(parents=True, exist_ok=True)
-        (self.dir / "shots").mkdir(exist_ok=True)
+        (self.dir / "shots").mkdir(parents=True, exist_ok=True)
         self.state_dir = state_dir
         self.archive_dir = archive_dir
         self.links = tabs.link_dir(state_dir)
@@ -158,6 +157,7 @@ class Session:
         t = int(msg.get("t") or time.time() * 1000)
         if kind == "dom":
             html = msg.pop("html").encode()
+            (self.dir / "dom").mkdir(exist_ok=True)
             name = self._unique(f"dom/{t}.html.gz")
             (self.dir / name).write_bytes(gzip.compress(html, compresslevel=6))
             msg["file"] = name

@@ -53,8 +53,8 @@ whether the new code is running. Each session's `start` record carries it.
 One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
 `-teams-<meeting code>` (`-teams` when the URL shows none):
 
-- the timeline, the records below less the debug-only ones (`attr`, `text`,
-  `children`, `mutation_summary`, `dom`, `shot_sample`, `state_videos`), in
+- the timeline, the records below less the debug-only ones (`shot_sample`,
+  `state_videos`), in
   the state dir while written and in the archive,
   `<archive_root>/hugin-meetings/tab/YYYY/<tab>.jsonl`, once it stops
 - the link to the recorder, `<state_dir>/tab/links/<tab>.json`: `status`
@@ -81,20 +81,21 @@ One tab session per click, `<YYYYMMDD-HHMMSS>-<meet-code>`, or
     with `src: pip` (`pip_other` for a tile's second meter element); naming
     uses them while the tab is hidden. Who presents is read from the window
     too, and a shared screen in it is sampled for `shots` like the tab's
-  - `attr` / `text` / `children`: DOM mutations, in full inside participant
-    tiles and list items, as counts per second elsewhere (`mutation_summary`)
   - `state_participants` / `state_presenting` / `state_ended` /
     `state_videos`: a first guess at structure, logged when it changes
   - `shot_sample`: each 2 s sample of the shared screen with its block-change
     fractions and the verdict (`save`, `unchanged`, `moving`, `too_soon`,
     `rate_capped`, `save_moving`)
-- `dom/<t>.html.gz`: the whole DOM every 10 s, when it changed; the floating
-  window's beside it, with `pip: true` on its `dom` record. Meet only: Teams
-  stopped in 0.1.7, after two meetings that needed no fixes
 - `shots/<t>.jpg`: the shared screen when it has changed and settled, or
   once a minute while it keeps moving (a video; `moving: true` on the `shot`
   record)
 - `../host-errors.log`: host failures across sessions
+
+Up to 0.1.7 the debug log also held the DOM mutations (`attr`, `text`,
+`children`, `mutation_summary`) and the whole DOM every 10 s (`dom/`), which
+is how the meters and the floating window were found. They went in 0.1.8,
+after Teams had run two meetings with no fixes and Meet had saved a share
+from its floating window (2026-12-18).
 
 ## Layout
 

@@ -20,8 +20,9 @@ It leaves three kinds of file:
   (CONVENTIONS.md, "The archive root"): moved in by rename when the session
   stops. The pipeline reads it to name speakers and to find the calendar
   event (``conference_code``).
-- **Debug** (``~/out/hugin-tab/<tab>/``): DOM snapshots, raw mutations and
-  shared-screen frames, for writing extractors against. Disposable.
+- **Debug** (``~/out/hugin-tab/<tab>/``): every record and the shared-screen
+  frames; up to extension 0.1.7 also DOM snapshots and raw mutations, for
+  writing extractors against. Disposable.
 """
 
 from __future__ import annotations

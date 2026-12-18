@@ -20,24 +20,17 @@
 // (panel=false: the People panel's markup is not known yet). Remote mute is
 // only a swapped icon; your own comes from the toolbar's mic button.
 //
-// These are what the extractors use. Under them the debug logging stays,
-// for Teams and for whatever Meet changes next:
-//   - the whole DOM every DOM_EVERY_MS (skipped when unchanged), Meet only:
-//     Teams ran two meetings with no fixes (2026-12-17, 12-18) and stopped
-//   - attribute/text/child mutations, in full inside participant tiles and
-//     list items (where the speaking indicator should live), as counts
-//     elsewhere
-//   - a first guess at structure: participants, who presents, call ended
-//   - a JPEG of the shared screen whenever it has changed
+// Beside them: participants, who presents, whether the call ended, and a
+// JPEG of the shared screen whenever it has changed. The DOM dumps and the
+// mutation log that found all this went in 0.1.8, once Teams had run two
+// meetings with no fixes and Meet a share in its floating window (2026-12-18).
 // Selectors lean on data-participant-id, role and aria-label: Meet's class
 // names and jsname values are obfuscated and change between releases.
 
 (() => {
-  const DOM_EVERY_MS = 10_000;
   const STATE_EVERY_MS = 2_000;
   const SHOT_SAMPLE_MS = 2_000;
   const FLUSH_EVERY_MS = 1_000;
-  const MAX_MUTATIONS_PER_FLUSH = 3_000;
   // Shared-screen frames. The screen is sampled as a 128x72 grey thumbnail
   // cut into 16x9 blocks of 8x8; a block has changed when its mean absolute
   // difference exceeds BLOCK_DIFF (0-255). A cursor or codec noise moves a
@@ -82,8 +75,6 @@
   // Microphone state from the buttons on a People-panel row (English UI).
   const MUTED_RE = /can't unmute|microphone is off/i;
   const UNMUTED_RE = /^Mute .+'s microphone$/;
-  // Written into the page by the Claude in Chrome extension; not Meet's.
-  const IGNORED_ATTRS = new Set(["data-claude-in-chrome"]);
 
   // Teams. The tile's data-tid carries the display name after this prefix.
   const TEAMS_TILE_PREFIX = "video-item-container-";
@@ -101,29 +92,22 @@
   const TEAMS_MIC_ON_PATH = "M10 13C11.6569";
   const TEAMS_SELF_MIC_RE = /^(Unmute|Mute) mic|^(Slå på|Stäng av) mikrofon/;
   const TEAMS_SHARING_RE = /^(Stop sharing|Sluta dela)$/;
-  // A call timer ("00:03", "01:02:14") changes the page every second.
-  const CLOCK_RE = /^\d{1,2}:\d{2}(:\d{2})?$/;
-  const CLOCK_IN_HTML_RE = />\d{1,2}:\d{2}(:\d{2})?</g;
 
   let session = null;
   let timers = [];
   let observer = null;
   let queue = [];
-  let dropped = 0;
-  let quietCounts = {};
   let lastState = {};
   let savedThumb = null;
   let prevThumb = null;
   let shotTimes = [];
   let meterLevels = {};
   let lastRoster = null;
-  let lastDomKey = null;
   let movingSince = null;
   let pipDoc = null;
   let pipWin = null;
   let pipObserver = null;
   let lastPip = null;
-  let lastPipDomKey = null;
 
   const now = () => Date.now();
   const frame = window === window.top ? {} : { frame: location.href.slice(0, 300) };
@@ -140,11 +124,6 @@
 
   function flush() {
     if (!session) return;
-    if (dropped || Object.keys(quietCounts).length) {
-      push("mutation_summary", { dropped, outside_tiles: quietCounts });
-      dropped = 0;
-      quietCounts = {};
-    }
     if (!queue.length) return;
     const events = queue;
     queue = [];
@@ -158,28 +137,6 @@
     return s.length > TEXT_CAP ? s.slice(0, TEXT_CAP) + "…" : s;
   }
 
-  function describe(node) {
-    const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-    if (!el) return {};
-    const tile = el.closest("[data-participant-id]");
-    const d = {
-      tag: el.tagName.toLowerCase(),
-      jsname: el.getAttribute("jsname"),
-      cls: clip(el.getAttribute("class")),
-      label: clip(el.getAttribute("aria-label")),
-      role: el.getAttribute("role"),
-      pid: tile ? tile.getAttribute("data-participant-id") : null,
-      in_list: !!el.closest('[role="listitem"]'),
-    };
-    if (!IS_MEET) {
-      d.tid = el.getAttribute("data-tid");
-      d.pid = teamsTileName(teamsTile(el));
-    }
-    return d;
-  }
-
-  // On Meet the signal should be in participant tiles and list items; on
-  // Teams nobody knows yet, so everything is logged in full there.
   const IS_MEET = location.hostname === "meet.google.com";
 
   function teamsTile(el) {
@@ -192,10 +149,6 @@
     if (!tile || tile.getAttribute("role") !== "menuitem") return null;
     if (tile.querySelector(`[data-tid^="${TEAMS_TILE_PREFIX}"]`)) return null;
     return tile.querySelector(TEAMS_STREAM_SEL)?.getAttribute("data-tid") || null;
-  }
-
-  function interesting(d, attr) {
-    return !IS_MEET || d.pid !== null || d.in_list || (attr || "").startsWith("aria-");
   }
 
   function meterLevel(cls) {
@@ -237,11 +190,10 @@
   // Meet's floating window. While its tab is hidden Meet moves the tiles
   // into a window of its own (2026-12-11: the tab hidden 60 % of a meeting,
   // its meters and a whole share lost), presumably a Document
-  // Picture-in-Picture window. A probe for now: `pip` says whether that
-  // window can be reached from here and what it holds, its DOM is dumped
-  // beside the page's, and its tile meters are logged as src "pip" (and
-  // "pip_other" for a tile's second meter element), which naming ignores
-  // until a meeting shows they are live.
+  // Picture-in-Picture window. `pip` says whether that window can be reached
+  // from here and what it holds, and its tile meters are logged as src "pip"
+  // (and "pip_other" for a tile's second meter element); naming uses "pip"
+  // while the window is open.
   function onPipMutations(records) {
     for (const r of records) if (r.attributeName === "class") onPipMeter(r.target);
   }
@@ -263,7 +215,6 @@
   function watchPip(doc) {
     pipObserver?.disconnect();
     pipObserver = null;
-    lastPipDomKey = null;
     pipDoc = doc;
     if (!doc) return;
     pipObserver = new MutationObserver(onPipMutations);
@@ -315,70 +266,12 @@
     push("pip", pip);
   }
 
-  // Noise that says nothing about the meeting: the call timer and <head>.
-  function noise(r) {
-    if (r.type === "characterData" && CLOCK_RE.test(r.target.data.trim())) return "clock";
-    if (document.head?.contains(r.target)) return `head:${r.type}`;
-    return null;
-  }
-
+  // Only class changes matter: they carry the meters.
   function onMutations(records) {
     for (const r of records) {
-      if (r.type === "attributes" && IGNORED_ATTRS.has(r.attributeName)) continue;
-      if (IS_MEET && r.type === "attributes" && r.attributeName === "class") onMeterChange(r.target);
-      if (!IS_MEET && r.type === "attributes" && r.attributeName === "class") onTeamsOutline(r.target);
-      const quiet = noise(r);
-      if (quiet) {
-        quietCounts[quiet] = (quietCounts[quiet] || 0) + 1;
-        continue;
-      }
-      const d = describe(r.target);
-      if (!interesting(d, r.attributeName) && r.type !== "childList") {
-        const key = r.type === "attributes" ? `attr:${r.attributeName}` : r.type;
-        quietCounts[key] = (quietCounts[key] || 0) + 1;
-        continue;
-      }
-      if (queue.length >= MAX_MUTATIONS_PER_FLUSH) {
-        dropped++;
-        continue;
-      }
-      if (r.type === "attributes") {
-        push("attr", { ...d, attr: r.attributeName, old: clip(r.oldValue),
-          new: clip(r.target.getAttribute(r.attributeName)) });
-      } else if (r.type === "characterData") {
-        push("text", { ...d, old: clip(r.oldValue), new: clip(r.target.data) });
-      } else {
-        const added = [...r.addedNodes].filter((n) => n.nodeType === Node.ELEMENT_NODE);
-        const removed = [...r.removedNodes].filter((n) => n.nodeType === Node.ELEMENT_NODE);
-        if (!added.length && !removed.length) continue;
-        if (!interesting(d) && !added.some((n) => n.textContent.trim())) {
-          quietCounts.childList = (quietCounts.childList || 0) + 1;
-          continue;
-        }
-        push("children", {
-          ...d,
-          added: added.map((n) => ({ ...describe(n), text: clip(n.textContent.trim()) })),
-          removed: removed.map((n) => ({ tag: n.tagName.toLowerCase(), label: clip(n.getAttribute("aria-label")) })),
-        });
-      }
+      if (IS_MEET) onMeterChange(r.target);
+      else onTeamsOutline(r.target);
     }
-  }
-
-  // A page that differs only in its clock is not dumped again.
-  function dumpDom() {
-    if (!IS_MEET) return;
-    const html = document.documentElement.outerHTML;
-    const key = html.replace(CLOCK_IN_HTML_RE, "><");
-    if (key !== lastDomKey) {
-      lastDomKey = key;
-      sendRecord({ type: "dom", t: now(), ...frame, url: location.href, html });
-    }
-    if (!pipDoc) return;
-    const pipHtml = pipDoc.documentElement.outerHTML;
-    const pipKey = pipHtml.replace(CLOCK_IN_HTML_RE, "><");
-    if (pipKey === lastPipDomKey) return;
-    lastPipDomKey = pipKey;
-    sendRecord({ type: "dom", t: now(), ...frame, pip: true, url: location.href, html: pipHtml });
   }
 
   function readState() {
@@ -613,7 +506,6 @@
   function start(id, resumed) {
     if (session) stop();  // a restart drops the old session's last second
     session = id;
-    lastDomKey = null;
     lastState = {};
     savedThumb = prevThumb = null;
     movingSince = null;
@@ -627,11 +519,7 @@
       viewport: { w: window.innerWidth, h: window.innerHeight },
     });
     observer = new MutationObserver(onMutations);
-    observer.observe(document.documentElement, {
-      subtree: true, childList: true, characterData: true, characterDataOldValue: true,
-      attributes: true, attributeOldValue: true,
-    });
-    guarded("dom", dumpDom)();
+    observer.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["class"] });
     guarded("state", pollState)();
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
@@ -640,7 +528,6 @@
     timers.push(
       setInterval(guarded("roster", pollRoster), ROSTER_EVERY_MS),
       setInterval(guarded("pip", pollPip), PIP_EVERY_MS),
-      setInterval(guarded("dom", dumpDom), DOM_EVERY_MS),
       setInterval(guarded("state", pollState), STATE_EVERY_MS),
       setInterval(guarded("shot", maybeShot), SHOT_SAMPLE_MS),
       setInterval(flush, FLUSH_EVERY_MS),
@@ -658,11 +545,6 @@
     document.removeEventListener("visibilitychange", onVisibility);
     timers.forEach(clearInterval);
     timers = [];
-    if (dropped || Object.keys(quietCounts).length) {
-      push("mutation_summary", { dropped, outside_tiles: quietCounts });
-      dropped = 0;
-      quietCounts = {};
-    }
     push("content_stopped", {});
     const rest = queue;
     queue = [];
